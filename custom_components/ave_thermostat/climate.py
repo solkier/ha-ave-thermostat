@@ -118,7 +118,8 @@ class AveCloudThermostat(ClimateEntity):
         self._session = None
         self._task = None
         self._pong_task = None
-        self._last_params_body = "68190101C099003A01010B01010205000005321E00031000"
+        # Prefisso comando scrittura parametri verso termostato C0 (non sovrascrivere con risposte 0CA9)
+        self._cmd_params_prefix = "68190101C099003A01010B01010205000005321E0003"
 
     async def async_added_to_hass(self):
         """Avvia la connessione WebSocket in background."""
@@ -254,7 +255,6 @@ class AveCloudThermostat(ClimateEntity):
                     updated = True
 
             elif hex_data.startswith("6819") and len(hex_data) >= 52:
-                self._last_params_body = hex_data[:-4]
                 flags_byte = int(hex_data[-8:-6], 16)
                 is_off = bool(flags_byte & 0x04)
                 self._attr_hvac_mode = HVACMode.OFF if is_off else HVACMode.HEAT
@@ -281,18 +281,12 @@ class AveCloudThermostat(ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode):
-        """Accende (HEAT -> bit 0x04 = 0) o spegne (OFF -> bit 0x04 = 1) il termostato AVE."""
+        """Accende (HEAT -> byte 10) o spegne (OFF -> byte 14) il termostato AVE."""
         if not self._ws:
             return
 
-        base = self._last_params_body
-        flags_byte = int(base[-4:-2], 16)
-        if hvac_mode == HVACMode.OFF:
-            flags_byte |= 0x04
-        else:
-            flags_byte &= ~0x04
-
-        avebus_body = f"{base[:-4]}{flags_byte:02X}{base[-2:]}"
+        state_hex = "1400" if hvac_mode == HVACMode.OFF else "1000"
+        avebus_body = f"{self._cmd_params_prefix}{state_hex}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         frame = build_ws_frame("ABM", avebus_msg).decode("latin1")
 
