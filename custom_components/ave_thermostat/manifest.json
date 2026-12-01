@@ -1,0 +1,11 @@
+{
+  "domain": "ave_thermostat",
+  "name": "AVE Cloud Smart Thermostat",
+  "codeowners": ["@TUO_UTENTE_GITHUB"],
+  "dependencies": [],
+  "documentation": "https://github.com/TUO_UTENTE_GITHUB/ha-ave-thermostat",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/TUO_UTENTE_GITHUB/ha-ave-thermostat/issues",
+  "requirements": ["aiohttp>=3.8.0"],
+  "version": "1.0.0"
+}
