@@ -118,7 +118,7 @@ class AveCloudThermostat(ClimateEntity):
         self._session = None
         self._task = None
         self._pong_task = None
-        # Prefisso comando scrittura parametri verso termostato C0 (non sovrascrivere con risposte 0CA9)
+        # Prefisso comando scrittura parametri verso termostato C0 (già testato e funzionante per ON/OFF)
         self._cmd_params_prefix = "68190101C099003A01010B01010205000005321E0003"
 
     async def async_added_to_hass(self):
@@ -266,13 +266,20 @@ class AveCloudThermostat(ClimateEntity):
             _LOGGER.debug("Errore parsing pacchetto AVE %s: %s", raw, exc)
 
     async def async_set_temperature(self, **kwargs):
-        """Invia il nuovo setpoint al termostato AVE come stringa WebSocket ufficiale."""
+        """Imposta modalità Manuale e invia il nuovo setpoint al termostato AVE."""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None or not self._ws:
             return
 
+        # 1. Forza modalità Manuale (01) con MODIFY_MODES_AND_VIEW_PARAMS (7812...) per evitare blocco AUTO
+        mode_body = "78120101C00156430001003A010000000000"
+        mode_msg = mode_body + build_crc_avebus(mode_body)
+        await self._ws.send_str(build_ws_frame("ABM", mode_msg).decode("latin1"))
+        await asyncio.sleep(0.2)
+
+        # 2. Invia il comando WRITE_SETPOINT ufficiale (10090101C063 + TEMP_HEX + CRC16)
         temp_int = int(round(temp * 10))
-        avebus_body = f"{self._serial_prefix}{temp_int:04X}"
+        avebus_body = f"10090101C063{temp_int:04X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         frame = build_ws_frame("ABM", avebus_msg).decode("latin1")
 
