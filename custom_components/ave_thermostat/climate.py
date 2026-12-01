@@ -58,7 +58,7 @@ def build_crc_dominaplus(frame_bytes: bytes) -> bytes:
 
 
 def build_ave_frame(*parts: str) -> bytes:
-    """Costruisce il frame binario esatto per WebSocket AVE Cloud (\x02 + parts + \x03 + CRC + \x04)."""
+    """Costruisce il frame esatto per WebSocket AVE Cloud (\x02 + parts + \x03 + CRC + \x04)."""
     body = "\x1d".join(parts).encode("ascii")
     raw = b"\x02" + body + b"\x03"
     return raw + build_crc_dominaplus(raw) + b"\x04"
@@ -216,7 +216,7 @@ class AveCloudThermostat(ClimateEntity):
             return
 
         try:
-            clean = raw.strip(b"\x02\x04").split(b"\x03")
+            clean = raw.strip(b"\x02\x04").split(b"\x03")[0]
             parts = clean.split(b"\x1d")
             if len(parts) < 2:
                 return
@@ -307,3 +307,4 @@ class AveCloudThermostat(ClimateEntity):
     async def async_turn_off(self):
         """Spegne il termostato."""
         await self.async_set_hvac_mode(HVACMode.OFF)
+
