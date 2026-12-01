@@ -38,8 +38,18 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
 )
 
 
-def calc_ave_checksum(frame_with_stx_etx: bytes) -> bytes:
-    """Calcola il checksum esatto AVE (0xFF ^ XOR di tutti i byte da STX a ETX)."""
+def build_crc_avebus(hex_str: str) -> str:
+    """Calcola il CRC a 16-bit (4 caratteri HEX) ufficiale AVEbus (THERMO_IOT_buildCRCAveBus)."""
+    crc = 0
+    for i in range(0, len(hex_str), 2):
+        byte_val = int(hex_str[i : i + 2], 16)
+        crc += 255 - byte_val
+    crc = (65535 - crc) & 0xFFFF
+    return f"{crc:04X}"
+
+
+def build_crc_dominaplus(frame_with_stx_etx: bytes) -> bytes:
+    """Calcola il CRC a 8-bit (2 caratteri HEX) del wrapper DominaPlus (0xFF ^ XOR)."""
     xor_val = 0
     for b in frame_with_stx_etx:
         xor_val ^= b
@@ -47,10 +57,10 @@ def calc_ave_checksum(frame_with_stx_etx: bytes) -> bytes:
     return f"{csum:02X}".encode("ascii")
 
 
-def build_ave_frame(payload: bytes) -> bytes:
-    """Costruisce un pacchetto AVE completo con STX, ETX, Checksum ed EOT."""
-    raw = b"\x02" + payload + b"\x03"
-    return raw + calc_ave_checksum(raw) + b"\x04"
+def prepare_dominaplus_message(dpcmd: str, msg: str) -> bytes:
+    """Costruisce il frame DominaPlus esatto (THERMO_IOT_prepareDominaPlusMessage)."""
+    raw = b"\x02" + dpcmd.encode("ascii") + b"\x1d" + msg.encode("ascii") + b"\x03"
+    return raw + build_crc_dominaplus(raw) + b"\x04"
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
@@ -105,6 +115,8 @@ class AveCloudThermostat(ClimateEntity):
         self._ws = None
         self._session = None
         self._task = None
+        # Salva l'ultimo payload parametri ricevuto (per preservare isteresi, offset, stagione su ON/OFF)
+        self._last_params_body = "68190101C099003A01010B01010205000005321E00031000"
 
     async def async_added_to_hass(self):
         """Avvia la connessione WebSocket in background."""
@@ -148,8 +160,10 @@ class AveCloudThermostat(ClimateEntity):
                     self._ws = ws
                     _LOGGER.info("Connesso a AVE Cloud WebSocket per impianto %s", self._plant_id)
 
-                    sub_frame = build_ave_frame(b"ABM 10090101C06300C3FA08")
-                    await ws.send_bytes(sub_frame)
+                    # Richiesta stato iniziale al termostato
+                    init_body = f"{self._serial_prefix}00C8"
+                    init_msg = init_body + build_crc_avebus(init_body)
+                    await ws.send_bytes(prepare_dominaplus_message("ABM", init_msg))
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
@@ -168,22 +182,24 @@ class AveCloudThermostat(ClimateEntity):
     def _parse_message(self, raw: bytes):
         """Decodifica i messaggi ricevuti da AVE Cloud."""
         if b"PING" in raw and self._ws:
-            pong = build_ave_frame(b"PONG")
+            pong_raw = b"\x02PONG\x03"
+            pong = pong_raw + build_crc_dominaplus(pong_raw) + b"\x04"
             self.hass.async_create_task(self._ws.send_bytes(pong))
             return
 
-        if b"abm\x1d" not in raw:
+        if b"abm\x1d" not in raw and b"ABM\x1d" not in raw:
             return
 
         try:
             clean = raw.strip(b"\x02\x04").split(b"\x03")[0]
             parts = clean.split(b"\x1d")
-            if len(parts) < 3:
+            if len(parts) < 2:
                 return
 
-            hex_data = parts[2].decode("ascii")
+            hex_data = parts[-1].decode("ascii")
             updated = False
 
+            # 1. Temperatura ambiente (es. B809FF010C2300C2FAB9 -> 00C2 = 19.4°C)
             if hex_data.startswith("B809FF01") and len(hex_data) >= 16:
                 ambient_hex = hex_data[12:16]
                 val = int(ambient_hex, 16) / 10.0
@@ -191,6 +207,7 @@ class AveCloudThermostat(ClimateEntity):
                     self._attr_current_temperature = val
                     updated = True
 
+            # 2. Temperatura target (es. 78180101CC56410001003A01813D2141011226030000D6ED79 -> 00D6 = 21.4°C)
             elif hex_data.startswith("78180101") and len(hex_data) >= 48:
                 target_hex = hex_data[42:46]
                 val = int(target_hex, 16) / 10.0
@@ -198,14 +215,13 @@ class AveCloudThermostat(ClimateEntity):
                     self._attr_target_temperature = val
                     updated = True
 
-            elif hex_data.startswith("68190101") and len(hex_data) >= 52:
-                mode_byte = hex_data[-2:]
-                if mode_byte == "AB":
-                    self._attr_hvac_mode = HVACMode.OFF
-                    updated = True
-                elif mode_byte in ("0B", "07"):
-                    self._attr_hvac_mode = HVACMode.HEAT
-                    updated = True
+            # 3. Stato parametri e ON/OFF (frame 6819... -> bit 0x04 del byte prima del CRC 16-bit)
+            elif hex_data.startswith("6819") and len(hex_data) >= 52:
+                self._last_params_body = hex_data[:-4]
+                flags_byte = int(hex_data[-8:-6], 16)
+                is_on = bool(flags_byte & 0x04)
+                self._attr_hvac_mode = HVACMode.HEAT if is_on else HVACMode.OFF
+                updated = True
 
             if updated:
                 self.async_write_ha_state()
@@ -213,37 +229,42 @@ class AveCloudThermostat(ClimateEntity):
             _LOGGER.debug("Errore parsing pacchetto AVE %s: %s", raw, exc)
 
     async def async_set_temperature(self, **kwargs):
-        """Invia il nuovo setpoint al termostato AVE."""
+        """Invia il nuovo setpoint al termostato AVE (WRITE_SETPOINT ufficiale)."""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None or not self._ws:
             return
 
         temp_int = int(round(temp * 10))
-        cmd = f"ABM {self._serial_prefix}{temp_int:04X}FA0D"
-        frame = build_ave_frame(cmd.encode("ascii"))
-        await self._ws.send_bytes(frame)
+        # Esempio: 10090101C063 + 00C8 + FA0D
+        avebus_body = f"{self._serial_prefix}{temp_int:04X}"
+        avebus_msg = avebus_body + build_crc_avebus(avebus_body)
+        frame = prepare_dominaplus_message("ABM", avebus_msg)
 
+        await self._ws.send_bytes(frame)
         self._attr_target_temperature = temp
         self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode):
-        """Accende (HEAT) o spegne (OFF) il termostato AVE."""
+        """Accende (HEAT) o spegne (OFF) il termostato AVE (WRITE_STATE ufficiale)."""
         if not self._ws:
             return
 
-        mode_suffix = "AB" if hvac_mode == HVACMode.OFF else "0B"
-        cmd = f"ABM 68190101C099003A01010B01010205000005321E00031000EA{mode_suffix}"
-        frame = build_ave_frame(cmd.encode("ascii"))
-        await self._ws.send_bytes(frame)
+        # Nella struttura AVEbus: locAvebusPayloadPart2 è il penultimo byte prima di Part3 e CRC-16
+        # Bit 2 (0x04) = stateVal (1 = ON, 0 = OFF)
+        base = self._last_params_body
+        flags_byte = int(base[-4:-2], 16)
+        if hvac_mode == HVACMode.HEAT:
+            flags_byte |= 0x04
+        else:
+            flags_byte &= ~0x04
 
+        avebus_body = f"{base[:-4]}{flags_byte:02X}{base[-2:]}"
+        avebus_msg = avebus_body + build_crc_avebus(avebus_body)
+        frame = prepare_dominaplus_message("ABM", avebus_msg)
+
+        await self._ws.send_bytes(frame)
         self._attr_hvac_mode = hvac_mode
         self.async_write_ha_state()
 
     async def async_turn_on(self):
         """Accende il termostato."""
-        await self.async_set_hvac_mode(HVACMode.HEAT)
-
-    async def async_turn_off(self):
-        """Spegne il termostato."""
-        await self.async_set_hvac_mode(HVACMode.OFF)
-
