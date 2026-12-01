@@ -216,7 +216,7 @@ class AveCloudThermostat(ClimateEntity):
             return
 
         try:
-            clean = raw.strip(b"\x02\x04").split(b"\x03")[0]
+            clean = raw.strip(b"\x02\x04").split(b"\x03")
             parts = clean.split(b"\x1d")
             if len(parts) < 2:
                 return
@@ -266,7 +266,7 @@ class AveCloudThermostat(ClimateEntity):
             _LOGGER.debug("Errore parsing pacchetto AVE %s: %s", raw, exc)
 
     async def async_set_temperature(self, **kwargs):
-        """Invia il nuovo setpoint al termostato AVE (WRITE_SETPOINT con CRC-16 ufficiale)."""
+        """Invia il nuovo setpoint al termostato AVE (frame WebSocket di testo come il browser)."""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None or not self._ws:
             return
@@ -274,9 +274,9 @@ class AveCloudThermostat(ClimateEntity):
         temp_int = int(round(temp * 10))
         avebus_body = f"{self._serial_prefix}{temp_int:04X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        frame = build_ave_frame("ABM", avebus_msg)
+        frame = build_ave_frame("ABM", avebus_msg).decode("latin1")
 
-        await self._ws.send_bytes(frame)
+        await self._ws.send_str(frame)
         self._attr_target_temperature = temp
         self.async_write_ha_state()
 
@@ -294,9 +294,9 @@ class AveCloudThermostat(ClimateEntity):
 
         avebus_body = f"{base[:-4]}{flags_byte:02X}{base[-2:]}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        frame = build_ave_frame("ABM", avebus_msg)
+        frame = build_ave_frame("ABM", avebus_msg).decode("latin1")
 
-        await self._ws.send_bytes(frame)
+        await self._ws.send_str(frame)
         self._attr_hvac_mode = hvac_mode
         self.async_write_ha_state()
 
