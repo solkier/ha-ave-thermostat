@@ -24,7 +24,7 @@ CONF_PLANT_ID = "plant_id"
 CONF_SERIAL = "serial"
 CONF_STEP = "step"
 
-AVE_URL = "https://avecloud.ave.it"
+AVE_URL = "https://ave.it"
 WS_URL = "wss://avecloud.ave.it/WebSocketService"
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
@@ -54,7 +54,7 @@ def build_ave_frame(payload: bytes) -> bytes:
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Configura l'entita climate AVE."""
+    """Configura l'entità climate AVE."""
     from . import DOMAIN
     conf = hass.data.get(DOMAIN, config)
     thermostat = AveCloudThermostat(
@@ -75,7 +75,11 @@ class AveCloudThermostat(ClimateEntity):
     _attr_name = "Termostato Salotto AVE"
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.HEAT, HVACMode.OFF]
-    _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
+    _attr_supported_features = (
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.TURN_ON
+        | ClimateEntityFeature.TURN_OFF
+    )
     _attr_min_temp = 5.0
     _attr_max_temp = 35.0
 
@@ -182,19 +186,26 @@ class AveCloudThermostat(ClimateEntity):
 
             if hex_data.startswith("B809FF01") and len(hex_data) >= 16:
                 ambient_hex = hex_data[12:16]
-                self._attr_current_temperature = int(ambient_hex, 16) / 10.0
-                updated = True
+                val = int(ambient_hex, 16) / 10.0
+                if 0.0 <= val <= 50.0:
+                    self._attr_current_temperature = val
+                    updated = True
 
             elif hex_data.startswith("78180101") and len(hex_data) >= 48:
                 target_hex = hex_data[42:46]
-                self._attr_target_temperature = int(target_hex, 16) / 10.0
-                updated = True
+                val = int(target_hex, 16) / 10.0
+                if 5.0 <= val <= 40.0:
+                    self._attr_target_temperature = val
+                    updated = True
 
-            elif hex_data.startswith(self._serial_prefix) and len(hex_data) >= len(self._serial_prefix) + 4:
-                idx = len(self._serial_prefix)
-                target_hex = hex_data[idx : idx + 4]
-                self._attr_target_temperature = int(target_hex, 16) / 10.0
-                updated = True
+            elif hex_data.startswith("68190101") and len(hex_data) >= 52:
+                mode_byte = hex_data[-2:]
+                if mode_byte == "AB":
+                    self._attr_hvac_mode = HVACMode.OFF
+                    updated = True
+                elif mode_byte in ("0B", "07"):
+                    self._attr_hvac_mode = HVACMode.HEAT
+                    updated = True
 
             if updated:
                 self.async_write_ha_state()
@@ -208,14 +219,31 @@ class AveCloudThermostat(ClimateEntity):
             return
 
         temp_int = int(round(temp * 10))
-        payload_str = f"abm\x1d1\x1d{self._serial_prefix}{temp_int:04X}FA09"
-        frame = build_ave_frame(payload_str.encode("ascii"))
+        cmd = f"ABM {self._serial_prefix}{temp_int:04X}FA0D"
+        frame = build_ave_frame(cmd.encode("ascii"))
         await self._ws.send_bytes(frame)
 
         self._attr_target_temperature = temp
         self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode):
-        """Imposta modalita riscaldamento/spento."""
+        """Accende (HEAT) o spegne (OFF) il termostato AVE."""
+        if not self._ws:
+            return
+
+        mode_suffix = "AB" if hvac_mode == HVACMode.OFF else "0B"
+        cmd = f"ABM 68190101C099003A01010B01010205000005321E00031000EA{mode_suffix}"
+        frame = build_ave_frame(cmd.encode("ascii"))
+        await self._ws.send_bytes(frame)
+
         self._attr_hvac_mode = hvac_mode
         self.async_write_ha_state()
+
+    async def async_turn_on(self):
+        """Accende il termostato."""
+        await self.async_set_hvac_mode(HVACMode.HEAT)
+
+    async def async_turn_off(self):
+        """Spegne il termostato."""
+        await self.async_set_hvac_mode(HVACMode.OFF)
+
