@@ -48,20 +48,26 @@ def build_crc_avebus(hex_str: str) -> str:
     return f"{crc:04X}"
 
 
-def build_crc_dominaplus(frame_bytes: bytes) -> bytes:
-    """Calcola il CRC a 8-bit DominaPlus (0xFF ^ XOR di tutti i byte da STX a ETX)."""
+def build_crc_ws(frame_str: str) -> str:
+    """Calcola il CRC a 8-bit ufficiale WS_CONNECTION_buildCRC (0xFF - XOR)."""
     xor_val = 0
-    for b in frame_bytes:
-        xor_val ^= b
-    csum = (0xFF ^ xor_val) & 0xFF
-    return f"{csum:02X}".encode("ascii")
+    for ch in frame_str:
+        xor_val ^= ord(ch)
+    csum = (0xFF - xor_val) & 0xFF
+    return f"{csum:02X}"
 
 
-def build_ave_frame(*parts: str) -> bytes:
-    """Costruisce il frame esatto per WebSocket AVE Cloud (\x02 + parts + \x03 + CRC + \x04)."""
-    body = "\x1d".join(parts).encode("ascii")
-    raw = b"\x02" + body + b"\x03"
-    return raw + build_crc_dominaplus(raw) + b"\x04"
+def build_iot_frame(*parts: str) -> bytes:
+    """Costruisce un frame IOT/PONG con separatore \x1d."""
+    body = "\x1d".join(parts)
+    raw = f"\x02{body}\x03"
+    return f"{raw}{build_crc_ws(raw)}\x04".encode("latin1")
+
+
+def build_abm_command_str(avebus_msg: str) -> str:
+    """Costruisce il comando ABM esatto con SPAZIO (\x02ABM <msg>\x03<CRC>\x04) come il portale web."""
+    raw = f"\x02ABM {avebus_msg}\x03"
+    return f"{raw}{build_crc_ws(raw)}\x04"
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
@@ -141,7 +147,7 @@ class AveCloudThermostat(ClimateEntity):
         try:
             while not ws.closed:
                 await asyncio.sleep(30)
-                await ws.send_bytes(build_ave_frame("PONG"))
+                await ws.send_bytes(build_iot_frame("PONG"))
         except asyncio.CancelledError:
             pass
 
@@ -178,13 +184,13 @@ class AveCloudThermostat(ClimateEntity):
                         self._keepalive_loop(ws), name="ave_cloud_pong"
                     )
 
-                    await ws.send_bytes(build_ave_frame("IOT", "GC"))
+                    await ws.send_bytes(build_iot_frame("IOT", "GC"))
                     await asyncio.sleep(0.2)
-                    await ws.send_bytes(build_ave_frame("IOT", "NP"))
+                    await ws.send_bytes(build_iot_frame("IOT", "NP"))
                     await asyncio.sleep(0.2)
-                    await ws.send_bytes(build_ave_frame("IOT", "GP"))
+                    await ws.send_bytes(build_iot_frame("IOT", "GP"))
                     await asyncio.sleep(0.2)
-                    await ws.send_bytes(build_ave_frame("IOT", "DL"))
+                    await ws.send_bytes(build_iot_frame("IOT", "DL"))
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
@@ -205,7 +211,7 @@ class AveCloudThermostat(ClimateEntity):
     def _parse_message(self, raw: bytes):
         """Decodifica i messaggi ricevuti da AVE Cloud."""
         if b"PING" in raw and self._ws:
-            self.hass.async_create_task(self._ws.send_bytes(build_ave_frame("PONG")))
+            self.hass.async_create_task(self._ws.send_bytes(build_iot_frame("PONG")))
             return
 
         if b"NAC" in raw:
@@ -266,7 +272,7 @@ class AveCloudThermostat(ClimateEntity):
             _LOGGER.debug("Errore parsing pacchetto AVE %s: %s", raw, exc)
 
     async def async_set_temperature(self, **kwargs):
-        """Invia il nuovo setpoint al termostato AVE (frame WebSocket di testo come il browser)."""
+        """Invia il nuovo setpoint al termostato AVE (\x02ABM <msg>\x03<CRC>\x04)."""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None or not self._ws:
             return
@@ -274,7 +280,7 @@ class AveCloudThermostat(ClimateEntity):
         temp_int = int(round(temp * 10))
         avebus_body = f"{self._serial_prefix}{temp_int:04X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        frame = build_ave_frame("ABM", avebus_msg).decode("latin1")
+        frame = build_abm_command_str(avebus_msg)
 
         await self._ws.send_str(frame)
         self._attr_target_temperature = temp
@@ -294,7 +300,7 @@ class AveCloudThermostat(ClimateEntity):
 
         avebus_body = f"{base[:-4]}{flags_byte:02X}{base[-2:]}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        frame = build_ave_frame("ABM", avebus_msg).decode("latin1")
+        frame = build_abm_command_str(avebus_msg)
 
         await self._ws.send_str(frame)
         self._attr_hvac_mode = hvac_mode
@@ -307,4 +313,3 @@ class AveCloudThermostat(ClimateEntity):
     async def async_turn_off(self):
         """Spegne il termostato."""
         await self.async_set_hvac_mode(HVACMode.OFF)
-
