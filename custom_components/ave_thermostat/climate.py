@@ -64,10 +64,10 @@ def build_iot_frame(*parts: str) -> bytes:
     return f"{raw}{build_crc_ws(raw)}\x04".encode("latin1")
 
 
-def build_abm_command_str(avebus_msg: str) -> str:
-    """Costruisce il comando ABM esatto con SPAZIO (\x02ABM <msg>\x03<CRC>\x04) come il portale web."""
+def build_abm_command_bytes(avebus_msg: str) -> bytes:
+    """Costruisce il comando ABM binario esatto con SPAZIO (\x02ABM <msg>\x03<CRC>\x04)."""
     raw = f"\x02ABM {avebus_msg}\x03"
-    return f"{raw}{build_crc_ws(raw)}\x04"
+    return f"{raw}{build_crc_ws(raw)}\x04".encode("latin1")
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
@@ -272,7 +272,7 @@ class AveCloudThermostat(ClimateEntity):
             _LOGGER.debug("Errore parsing pacchetto AVE %s: %s", raw, exc)
 
     async def async_set_temperature(self, **kwargs):
-        """Invia il nuovo setpoint al termostato AVE (\x02ABM <msg>\x03<CRC>\x04)."""
+        """Invia il nuovo setpoint al termostato AVE (\x02ABM <msg>\x03<CRC>\x04 in binario)."""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None or not self._ws:
             return
@@ -280,9 +280,9 @@ class AveCloudThermostat(ClimateEntity):
         temp_int = int(round(temp * 10))
         avebus_body = f"{self._serial_prefix}{temp_int:04X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        frame = build_abm_command_str(avebus_msg)
+        frame = build_abm_command_bytes(avebus_msg)
 
-        await self._ws.send_str(frame)
+        await self._ws.send_bytes(frame)
         self._attr_target_temperature = temp
         self.async_write_ha_state()
 
@@ -300,9 +300,9 @@ class AveCloudThermostat(ClimateEntity):
 
         avebus_body = f"{base[:-4]}{flags_byte:02X}{base[-2:]}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        frame = build_abm_command_str(avebus_msg)
+        frame = build_abm_command_bytes(avebus_msg)
 
-        await self._ws.send_str(frame)
+        await self._ws.send_bytes(frame)
         self._attr_hvac_mode = hvac_mode
         self.async_write_ha_state()
 
