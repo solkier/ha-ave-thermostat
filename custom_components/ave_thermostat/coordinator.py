@@ -1,17 +1,19 @@
+"""Coordinatore WebSocket AVE Cloud con auto-discovery dinamica dei termostati."""
 import asyncio
 import base64
+from dataclasses import dataclass, field
 import logging
+from typing import Callable
 import aiohttp
 from homeassistant.helpers.entity import DeviceInfo
 
-_LOGGER = logging.getLogger(__name__)
+from .const import AVE_BASE_URL, AVE_MAIN_URL, AVE_WS_URL, DOMAIN
 
-AVE_URL = "https://ave.it"
-WS_URL = "wss://avecloud.ave.it/WebSocketService"
+_LOGGER = logging.getLogger(__name__)
 
 
 def build_crc_avebus(hex_str: str) -> str:
-    """Calcola il CRC a 16-bit (4 caratteri HEX) ufficiale AVEbus (THERMO_IOT_buildCRCAveBus)."""
+    """Calcola il CRC a 16-bit ufficiale AVEbus."""
     crc = 0
     for i in range(0, len(hex_str), 2):
         byte_val = int(hex_str[i : i + 2], 16)
@@ -21,7 +23,7 @@ def build_crc_avebus(hex_str: str) -> str:
 
 
 def build_crc_ws(frame_str: str) -> str:
-    """Calcola il CRC a 8-bit ufficiale WS_CONNECTION_buildCRC (0xFF - XOR)."""
+    """Calcola il CRC a 8-bit ufficiale WS_CONNECTION_buildCRC."""
     xor_val = 0
     for ch in frame_str:
         xor_val ^= ord(ch)
@@ -30,90 +32,143 @@ def build_crc_ws(frame_str: str) -> str:
 
 
 def build_ws_frame(*parts: str) -> bytes:
-    """Costruisce il frame esatto DominaPlus (\x02 + parts separati da \x1d + \x03 + CRC + \x04)."""
+    """Costruisce il frame DominaPlus."""
     body = "\x1d".join(parts)
     raw = f"\x02{body}\x03"
     return f"{raw}{build_crc_ws(raw)}\x04".encode("latin1")
 
 
-class AveThermostatCoordinator:
-    """Gestisce l'unica connessione WebSocket AVE Cloud e condivide lo stato con tutte le entità."""
+@dataclass
+class AveThermostatDevice:
+    """Rappresenta un singolo termostato rilevato sull'impianto."""
 
-    def __init__(self, hass, username: str, userparam: str, plant_id: str, serial_prefix: str, step: float):
+    plant_id: str
+    plant_name: str
+    device_id: str  # es. "0101" o indirizzo esadecimale estratto dal bus
+    name: str
+    current_temperature: float | None = None
+    target_temperature: float | None = None
+    current_humidity: int | None = None
+    cpu_temperature: int | None = None
+    is_on: bool = True
+    child_lock: bool = False
+    night_reduction: bool = False
+    window_control: bool = False
+    window_open: bool = False
+    season: str = "Inverno"
+    function_mode: str = "Manuale"
+    view_mode: str = "Umidità"
+    cmd_params_prefix: str = "68190101C099003A01010B01010205000005321E0003"
+    flags_byte: int = 0x10
+    splits_byte: int = 0x00
+    listeners: list[Callable[[], None]] = field(default_factory=list)
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, f"{self.plant_id}_{self.device_id}")},
+            name=self.name,
+            manufacturer="AVE S.p.A.",
+            model="DOMINA Smart IoT",
+            configuration_url=AVE_BASE_URL,
+        )
+
+    def register_listener(self, callback: Callable[[], None]) -> None:
+        self.listeners.append(callback)
+
+    def notify(self) -> None:
+        for cb in list(self.listeners):
+            cb()
+
+
+class AveThermostatCoordinator:
+    """Gestisce il WebSocket AVE Cloud e crea automaticamente i dispositivi rilevati."""
+
+    def __init__(
+        self,
+        hass,
+        username: str,
+        userparam: str,
+        plant_id: str,
+        plant_name: str,
+        step: float,
+    ) -> None:
         self.hass = hass
         self.username = username
         self.userparam = userparam
         self.plant_id = plant_id
-        self.serial_prefix = serial_prefix
+        self.plant_name = plant_name
         self.step = step
 
-        # Stati condivisi del termostato
-        self.current_temperature: float | None = None
-        self.target_temperature: float | None = None
-        self.current_humidity: int | None = None
-        self.cpu_temperature: int | None = None
-        self.is_on: bool = True
-        self.child_lock: bool = False
-        self.night_reduction: bool = False
-        self.window_control: bool = False
-        self.window_open: bool = False
-        self.season: str = "Inverno"          # "Inverno" (0) | "Estate" (1)
-        self.function_mode: str = "Manuale"   # "Automatico" (0) | "Manuale" (1) | "Assente" (2)
-        self.view_mode: str = "Umidità"       # "Spento" (0) | "Umidità" (1) | "Ora" (2) | "Data" (3)
-
-        # Byte parametri base (catturato dai log reali del termostato 003A)
-        self._cmd_params_prefix = "68190101C099003A01010B01010205000005321E0003"
-        self._flags_byte = 0x10
-        self._splits_byte = 0x00
+        self.devices: dict[str, AveThermostatDevice] = {}
+        self._platform_callbacks: dict[str, Callable[[AveThermostatDevice], None]] = {}
 
         self._ws = None
         self._session = None
         self._task = None
         self._pong_task = None
-        self._listeners = []
+        self._stopped = False
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Raggruppa tutte le entità sotto un unico Dispositivo ufficiale in Home Assistant."""
-        return DeviceInfo(
-            identifiers={("ave_thermostat", f"{self.plant_id}_{self.serial_prefix}")},
-            name="Termostato Salotto AVE",
-            manufacturer="AVE S.p.A.",
-            model="DOMINA Smart IoT (003A)",
-            configuration_url="https://ave.it",
-        )
+    def register_platform_callback(
+        self, platform: str, callback: Callable[[AveThermostatDevice], None]
+    ) -> None:
+        """Registra il callback di una piattaforma per aggiungere nuove entità a caldo."""
+        self._platform_callbacks[platform] = callback
+        for device in self.devices.values():
+            callback(device)
 
-    def register_listener(self, callback):
-        """Registra una entità per ricevere aggiornamenti istantanei."""
-        self._listeners.append(callback)
+    def _get_or_create_device(self, device_id: str, custom_name: str | None = None) -> AveThermostatDevice:
+        """Restituisce un dispositivo esistente o lo crea e lo espone a Home Assistant."""
+        if device_id not in self.devices:
+            idx = len(self.devices) + 1
+            default_name = (
+                f"Termostato {self.plant_name}"
+                if idx == 1
+                else f"Termostato {self.plant_name} {idx}"
+            )
+            device = AveThermostatDevice(
+                plant_id=self.plant_id,
+                plant_name=self.plant_name,
+                device_id=device_id,
+                name=custom_name or default_name,
+            )
+            self.devices[device_id] = device
+            _LOGGER.info("Rilevato nuovo termostato AVE: %s (ID: %s)", device.name, device_id)
+            for cb in self._platform_callbacks.values():
+                cb(device)
+        elif custom_name and self.devices[device_id].name.startswith("Termostato "):
+            self.devices[device_id].name = custom_name
+        return self.devices[device_id]
 
-    def _notify_listeners(self):
-        """Notifica tutte le entità collegate."""
-        for cb in self._listeners:
-            cb()
-
-    async def async_start(self):
-        """Avvia il loop WebSocket in background."""
+    async def async_start(self) -> None:
+        self._stopped = False
         self._task = self.hass.async_create_background_task(
-            self._ws_loop(), name="ave_cloud_ws_loop"
+            self._ws_loop(), name=f"ave_cloud_ws_{self.plant_id}"
         )
-    async def _keepalive_loop(self, ws):
-        """Invia PONG ogni 30 secondi esattamente come il portale web AVE."""
+
+    async def async_stop(self) -> None:
+        self._stopped = True
+        if self._pong_task:
+            self._pong_task.cancel()
+        if self._task:
+            self._task.cancel()
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    async def _keepalive_loop(self, ws) -> None:
         try:
-            while not ws.closed:
+            while not ws.closed and not self._stopped:
                 await asyncio.sleep(30)
                 await ws.send_bytes(build_ws_frame("PONG"))
         except asyncio.CancelledError:
             pass
-
-    async def _ws_loop(self):
-        """Mantiene aperta la connessione WebSocket con riconnessione automatica."""
+    async def _ws_loop(self) -> None:
         system_id_b64 = base64.b64encode(self.plant_id.encode("ascii")).decode("ascii")
         headers = {
             "User-Agent": "Mozilla/5.0",
             "X-Requested-With": "XMLHttpRequest",
-            "Origin": AVE_URL,
-            "Referer": f"{AVE_URL}/sinottico2.0/UI/listImpianti.php",
+            "Origin": AVE_BASE_URL,
+            "Referer": f"{AVE_BASE_URL}/sinottico2.0/UI/listImpianti.php",
         }
         cookies = {
             "username": self.username,
@@ -122,21 +177,21 @@ class AveThermostatCoordinator:
             "IOT_selectedGUI": "legacy",
         }
 
-        while True:
+        while not self._stopped:
             try:
                 self._session = aiohttp.ClientSession(headers=headers, cookies=cookies)
                 await self._session.post(
-                    f"{AVE_URL}/Main",
+                    AVE_MAIN_URL,
                     data={"operation": "getSystem", "id_impianto": self.plant_id},
                 )
-                async with self._session.ws_connect(WS_URL, origin=AVE_URL) as ws:
+                async with self._session.ws_connect(AVE_WS_URL, origin=AVE_BASE_URL) as ws:
                     self._ws = ws
                     _LOGGER.info("Connesso a AVE Cloud WebSocket per impianto %s", self.plant_id)
 
                     if self._pong_task:
                         self._pong_task.cancel()
                     self._pong_task = self.hass.async_create_background_task(
-                        self._keepalive_loop(ws), name="ave_cloud_pong"
+                        self._keepalive_loop(ws), name=f"ave_cloud_pong_{self.plant_id}"
                     )
 
                     await ws.send_bytes(build_ws_frame("IOT", "GC"))
@@ -149,12 +204,20 @@ class AveThermostatCoordinator:
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
-                            raw = msg.data if isinstance(msg.data, bytes) else msg.data.encode("latin1")
+                            raw = (
+                                msg.data
+                                if isinstance(msg.data, bytes)
+                                else msg.data.encode("latin1")
+                            )
                             self._parse_message(raw)
             except asyncio.CancelledError:
                 break
             except Exception as err:
-                _LOGGER.warning("Connessione AVE Cloud persa (%s), riconnessione tra 15s...", err)
+                if self._stopped:
+                    break
+                _LOGGER.warning(
+                    "Connessione AVE Cloud persa (%s), riconnessione tra 15s...", err
+                )
                 self._ws = None
                 await asyncio.sleep(15)
             finally:
@@ -163,111 +226,149 @@ class AveThermostatCoordinator:
                 if self._session and not self._session.closed:
                     await self._session.close()
 
-    def _parse_message(self, raw: bytes):
-        """Decodifica tutti i pacchetti ricevuti da AVE Cloud."""
+    def _parse_message(self, raw: bytes) -> None:
         if b"PING" in raw and self._ws:
             self.hass.async_create_task(self._ws.send_bytes(build_ws_frame("PONG")))
             return
 
         if b"NAC" in raw:
-            _LOGGER.warning("AVE Cloud: gateway occupato (2 connessioni già attive). Chiudi l'app/browser AVE.")
+            _LOGGER.warning(
+                "AVE Cloud: gateway occupato (2 connessioni già attive). Chiudi l'app/browser AVE."
+            )
             return
 
-        if b"abm\x1d" not in raw and b"ABM\x1d" not in raw:
+        clean = raw.strip(b"\x02\x04").split(b"\x03")[0]
+        parts = clean.split(b"\x1d")
+        if len(parts) < 2:
             return
 
-        try:
-            clean = raw.strip(b"\x02\x04").split(b"\x03")[0]
-            parts = clean.split(b"\x1d")
-            if len(parts) < 2:
+        cmd = parts[0].decode("latin1").upper()
+        if cmd not in ("ABM", "IOT"):
+            return
+
+        # Auto-discovery da pacchetti DL / GC se contengono nomi stanze/dispositivi
+        if cmd == "IOT" and len(parts) >= 3:
+            sub = parts[1].decode("latin1").upper()
+            if sub in ("DL", "GC"):
+                self._parse_discovery_frame(parts[2:])
                 return
 
-            hex_data = parts[-1].decode("ascii").upper()
-            updated = False
+        hex_data = parts[-1].decode("ascii", errors="ignore").upper()
+        if len(hex_data) < 12:
+            return
 
-            # 1. Temperatura ambiente breve (B809FF01...)
-            if hex_data.startswith("B809FF01") and len(hex_data) >= 16:
-                val = int(hex_data[12:16], 16) / 10.0
-                if 0.0 <= val <= 50.0:
-                    self.current_temperature = val
-                    updated = True
+        # Estrae l'indirizzo sorgente/destinazione AVEbus (es. byte 2-3: "0101")
+        dev_addr = hex_data[4:8]
+        if dev_addr == "FF01" and len(hex_data) >= 12:
+            dev_addr = hex_data[8:12]
 
-            # 2. Telemetria estesa (781D0101...: Tmeas, Hmeas, Tsens, Tcpu)
-            elif hex_data.startswith("781D0101") and len(hex_data) >= 48:
-                t_val = int(hex_data[22:26], 16) / 10.0
-                h_val = int(hex_data[26:28], 16)
-                sp_val = int(hex_data[28:32], 16) / 10.0
-                cpu_val = int(hex_data[46:48], 16)
-                if 0.0 <= t_val <= 50.0:
-                    self.current_temperature = t_val
-                if 0 <= h_val <= 100:
-                    self.current_humidity = h_val
-                if 5.0 <= sp_val <= 40.0:
-                    self.target_temperature = sp_val
-                if 0 <= cpu_val <= 100:
-                    self.cpu_temperature = cpu_val
+        device = self._get_or_create_device(dev_addr)
+        updated = False
+
+        # 1. Temperatura ambiente breve (B809FF01...)
+        if hex_data.startswith("B809FF01") and len(hex_data) >= 16:
+            val = int(hex_data[12:16], 16) / 10.0
+            if 0.0 <= val <= 50.0:
+                device.current_temperature = val
                 updated = True
 
-            # 3. Pacchetto stato setpoint + modalità (78180101...)
-            elif hex_data.startswith("78180101") and len(hex_data) >= 48:
-                val = int(hex_data[42:46], 16) / 10.0
-                if 5.0 <= val <= 40.0:
-                    self.target_temperature = val
-                updated = True
+        # 2. Telemetria estesa (781D0101...: Tmeas, Hmeas, Tsens, Tcpu)
+        elif hex_data.startswith("781D") and len(hex_data) >= 48:
+            t_val = int(hex_data[22:26], 16) / 10.0
+            h_val = int(hex_data[26:28], 16)
+            sp_val = int(hex_data[28:32], 16) / 10.0
+            cpu_val = int(hex_data[46:48], 16)
+            if 0.0 <= t_val <= 50.0:
+                device.current_temperature = t_val
+            if 0 <= h_val <= 100:
+                device.current_humidity = h_val
+            if 5.0 <= sp_val <= 40.0:
+                device.target_temperature = sp_val
+            if 0 <= cpu_val <= 100:
+                device.cpu_temperature = cpu_val
+            updated = True
 
-            # 4. Pacchetto parametri completi (6819...): ON/OFF, Blocco Bambino, Riduzione Notturna, Finestra, Stagione
-            elif hex_data.startswith("6819") and len(hex_data) >= 52:
-                flags = int(hex_data[-8:-6], 16)
-                self._flags_byte = flags
-                self._splits_byte = int(hex_data[-6:-4], 16)
-                self.is_on = not bool(flags & 0x04)
-                self.child_lock = bool(flags & 0x02)
-                self.window_control = bool(flags & 0x08)
-                self.night_reduction = bool(flags & 0x40)
-                self.season = "Estate" if (flags & 0x01) else "Inverno"
-                updated = True
+        # 3. Pacchetto stato setpoint (7818...)
+        elif hex_data.startswith("7818") and len(hex_data) >= 48:
+            val = int(hex_data[42:46], 16) / 10.0
+            if 5.0 <= val <= 40.0:
+                device.target_temperature = val
+            updated = True
 
-            # 5. Stato finestra aperta/chiusa (4809...)
-            elif hex_data.startswith("48090101") and len(hex_data) >= 16:
-                win_byte = int(hex_data[12:14], 16)
-                self.window_open = (win_byte == 0x02)
-                updated = True
+        # 4. Pacchetto parametri completi (6819...)
+        elif hex_data.startswith("6819") and len(hex_data) >= 52:
+            device.cmd_params_prefix = hex_data[:44]
+            flags = int(hex_data[-8:-6], 16)
+            device.flags_byte = flags
+            device.splits_byte = int(hex_data[-6:-4], 16)
+            device.is_on = not bool(flags & 0x04)
+            device.child_lock = bool(flags & 0x02)
+            device.window_control = bool(flags & 0x08)
+            device.night_reduction = bool(flags & 0x40)
+            device.season = "Estate" if (flags & 0x01) else "Inverno"
+            updated = True
 
-            if updated:
-                self._notify_listeners()
-        except Exception as exc:
-            _LOGGER.debug("Errore parsing pacchetto AVE %s: %s", raw, exc)
+        # 5. Stato finestra aperta/chiusa (4809...)
+        elif hex_data.startswith("4809") and len(hex_data) >= 16:
+            win_byte = int(hex_data[12:14], 16)
+            device.window_open = win_byte == 0x02
+            updated = True
 
-    async def send_program_flags(self, *, is_on=None, child_lock=None, night_reduction=None, window_control=None, season=None):
-        """Invia il frame 6819 aggiornando uno o più flag ufficiali AVE."""
+        if updated:
+            device.notify()
+
+    def _parse_discovery_frame(self, fields: list[bytes]) -> None:
+        """Tenta di estrarre indirizzi e nomi dei termostati dai frame DL/GC."""
+        for item in fields:
+            text = item.decode("latin1", errors="ignore").strip()
+            if "=" in text or ":" in text:
+                sep = "=" if "=" in text else ":"
+                key, _, val = text.partition(sep)
+                if len(key) == 4 and all(c in "0123456789ABCDEFabcdef" for c in key):
+                    self._get_or_create_device(key.upper(), custom_name=val.strip() or None)
+
+    async def send_program_flags(
+        self,
+        device: AveThermostatDevice,
+        *,
+        is_on=None,
+        child_lock=None,
+        night_reduction=None,
+        window_control=None,
+        season=None,
+    ) -> None:
         if not self._ws:
             return
 
-        flags = self._flags_byte
+        flags = device.flags_byte
         if is_on is not None:
             flags = (flags & ~0x04) if is_on else (flags | 0x04)
-            self.is_on = is_on
+            device.is_on = is_on
         if child_lock is not None:
             flags = (flags | 0x02) if child_lock else (flags & ~0x02)
-            self.child_lock = child_lock
+            device.child_lock = child_lock
         if window_control is not None:
             flags = (flags | 0x08) if window_control else (flags & ~0x08)
-            self.window_control = window_control
+            device.window_control = window_control
         if night_reduction is not None:
             flags = (flags | 0x40) if night_reduction else (flags & ~0x40)
-            self.night_reduction = night_reduction
+            device.night_reduction = night_reduction
         if season is not None:
             flags = (flags | 0x01) if season == "Estate" else (flags & ~0x01)
-            self.season = season
+            device.season = season
 
-        self._flags_byte = flags
-        avebus_body = f"{self._cmd_params_prefix}{flags:02X}{self._splits_byte:02X}"
+        device.flags_byte = flags
+        avebus_body = f"{device.cmd_params_prefix}{flags:02X}{device.splits_byte:02X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
-        self._notify_listeners()
+        device.notify()
 
-    async def send_mode_and_view(self, function_mode: str | None = None, view_mode: str | None = None):
-        """Invia il frame 7812 (MODIFY_MODES_AND_VIEW_PARAMS) per modalità Auto/Manuale/Assente e schermo standby."""
+    async def send_mode_and_view(
+        self,
+        device: AveThermostatDevice,
+        function_mode: str | None = None,
+        view_mode: str | None = None,
+    ) -> None:
         if not self._ws:
             return
 
@@ -275,29 +376,27 @@ class AveThermostatCoordinator:
         view_map = {"Spento": 0, "Umidità": 1, "Ora": 2, "Data": 3}
 
         if function_mode is not None:
-            self.function_mode = function_mode
+            device.function_mode = function_mode
         if view_mode is not None:
-            self.view_mode = view_mode
+            device.view_mode = view_mode
 
-        f_code = mode_map.get(self.function_mode, 1)
-        v_code = 0x80 | view_map.get(self.view_mode, 1)  # Bit 0x80 = viewModeStatusUpdateEnable
-        avebus_body = f"78120101C00156430001003A{f_code:02X}{v_code:02X}00000000"
+        f_code = mode_map.get(device.function_mode, 1)
+        v_code = 0x80 | view_map.get(device.view_mode, 1)
+        avebus_body = f"7812{device.device_id}C00156430001003A{f_code:02X}{v_code:02X}00000000"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
-        self._notify_listeners()
+        device.notify()
 
-    async def send_setpoint(self, temp: float):
-        """Imposta modalità Manuale e invia il setpoint (10090101C063...)."""
+    async def send_setpoint(self, device: AveThermostatDevice, temp: float) -> None:
         if not self._ws:
             return
 
-        await self.send_mode_and_view(function_mode="Manuale")
+        await self.send_mode_and_view(device, function_mode="Manuale")
         await asyncio.sleep(0.2)
 
         temp_int = int(round(temp * 10))
-        avebus_body = f"10090101C063{temp_int:04X}"
+        avebus_body = f"1009{device.device_id}C063{temp_int:04X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
-        self.target_temperature = temp
-        self._notify_listeners()
-
+        device.target_temperature = temp
+        device.notify()
