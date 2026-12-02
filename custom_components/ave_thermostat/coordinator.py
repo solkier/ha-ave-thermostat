@@ -194,12 +194,8 @@ class AveThermostatCoordinator:
                     await ws.send_bytes(build_ws_frame("IOT", "GP"))
                     await asyncio.sleep(0.2)
                     await ws.send_bytes(build_ws_frame("IOT", "DL"))
-
-                    for q in ("28090101C099003A", "280901010CA9003A", "08090101C099003A"):
-                        await asyncio.sleep(0.3)
-                        await ws.send_str(
-                            build_ws_frame("ABM", q + build_crc_avebus(q)).decode("latin1")
-                        )
+                    await asyncio.sleep(0.2)
+                    await ws.send_bytes(build_ws_frame("IOT", "TT"))
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
@@ -225,13 +221,14 @@ class AveThermostatCoordinator:
                 if self._session and not self._session.closed:
                     await self._session.close()
     def _parse_message(self, raw: bytes) -> None:
-        """Parsa i messaggi in arrivo dal WebSocket gestendo PING, gateway occupato e frame termostato."""
         if b"PING" in raw and self._ws:
             self.hass.async_create_task(self._ws.send_bytes(build_ws_frame("PONG")))
             return
 
         if b"NAC" in raw:
-            _LOGGER.warning("AVE Cloud: gateway occupato (2 connessioni già attive). Chiudi l'app/browser AVE.")
+            _LOGGER.warning(
+                "AVE Cloud: gateway occupato (2 connessioni già attive). Chiudi l'app/browser AVE."
+            )
             return
 
         clean = raw.strip(b"\x02\x04").split(b"\x03")[0]
@@ -270,6 +267,7 @@ class AveThermostatCoordinator:
             if 0.0 <= val <= 50.0:
                 device.current_temperature = val
                 updated = True
+
         elif hex_data.startswith("781D"):
             t_val = int(hex_data[22:26], 16) / 10.0
             h_val = int(hex_data[26:28], 16)
@@ -281,6 +279,7 @@ class AveThermostatCoordinator:
             if 5.0 <= sp_val <= 40.0:
                 device.target_temperature = sp_val
             updated = True
+
         elif hex_data.startswith("7818"):
             val = int(hex_data[42:46], 16) / 10.0
             if 5.0 <= val <= 40.0:
@@ -290,6 +289,7 @@ class AveThermostatCoordinator:
             if mode_byte in rev_mode:
                 device.function_mode = rev_mode[mode_byte]
             updated = True
+
         elif hex_data.startswith("6819"):
             if hex_data.startswith("68190101C099"):
                 device.cmd_params_prefix = hex_data[:44]
@@ -305,7 +305,7 @@ class AveThermostatCoordinator:
             device.notify()
 
     def _parse_discovery_frame(self, fields: list[bytes]) -> None:
-        """Estrae il nome del termostato dai frame di discovery DL/GC."""
+        """Tenta di estrarre il nome del termostato dai frame DL/GC."""
         for item in fields:
             text = item.decode("latin1", errors="ignore").strip()
             if "=" in text or ":" in text:
@@ -325,7 +325,6 @@ class AveThermostatCoordinator:
         window_control=None,
         season=None,
     ) -> None:
-        """Invia i flag di programmazione e stato al termostato via AVEbus."""
         if not self._ws:
             return
 
@@ -358,7 +357,6 @@ class AveThermostatCoordinator:
         function_mode: str | None = None,
         view_mode: str | None = None,
     ) -> None:
-        """Imposta la modalità di funzionamento e la modalità di visualizzazione."""
         if not self._ws:
             return
 
@@ -378,7 +376,6 @@ class AveThermostatCoordinator:
         device.notify()
 
     async def send_setpoint(self, device: AveThermostatDevice, temp: float) -> None:
-        """Imposta la temperatura desiderata (setpoint) convertendola in formato AVEbus."""
         if not self._ws:
             return
 
