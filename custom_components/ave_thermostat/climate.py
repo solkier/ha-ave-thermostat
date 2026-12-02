@@ -62,10 +62,15 @@ class AveClimateEntity(ClimateEntity, RestoreEntity):
             elif last_state.state in (HVACMode.HEAT, HVACMode.COOL):
                 self._dev.is_on = True
                 self._dev.flags_byte &= ~0x04
-                self._dev.season = "Estate" if last_state.state == HVACMode.COOL else "Inverno"
-            if (preset := last_state.attributes.get("preset_mode")) in self._attr_preset_modes:
+                self._dev.season = (
+                    "Estate" if last_state.state == HVACMode.COOL else "Inverno"
+                )
+            if (
+                preset := last_state.attributes.get("preset_mode")
+            ) in self._attr_preset_modes:
                 self._dev.function_mode = preset
         self._dev.register_listener(self.async_write_ha_state)
+        self.async_write_ha_state()
 
     @property
     def current_temperature(self) -> float | None:
@@ -98,9 +103,13 @@ class AveClimateEntity(ClimateEntity, RestoreEntity):
         if hvac_mode == HVACMode.OFF:
             await self._coord.send_program_flags(self._dev, is_on=False)
         elif hvac_mode == HVACMode.COOL:
-            await self._coord.send_program_flags(self._dev, is_on=True, season="Estate")
+            await self._coord.send_program_flags(
+                self._dev, is_on=True, season="Estate"
+            )
         else:
-            await self._coord.send_program_flags(self._dev, is_on=True, season="Inverno")
+            await self._coord.send_program_flags(
+                self._dev, is_on=True, season="Inverno"
+            )
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         await self._coord.send_mode_and_view(self._dev, function_mode=preset_mode)
