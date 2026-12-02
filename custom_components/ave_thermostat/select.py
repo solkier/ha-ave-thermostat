@@ -1,66 +1,44 @@
+"""Select automatico per la visualizzazione display in standby."""
 from homeassistant.components.select import SelectEntity
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-DOMAIN = "ave_thermostat"
-
-
-async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Configura i selettori di configurazione del termostato AVE."""
-    coord = hass.data[DOMAIN]
-    async_add_entities(
-        [
-            AveSeasonSelect(coord),
-            AveViewModeSelect(coord),
-        ]
-    )
+from .const import DOMAIN
+from .coordinator import AveThermostatCoordinator, AveThermostatDevice
 
 
-class AveSeasonSelect(SelectEntity):
-    """Selettore Stagione (Inverno / Estate)."""
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    coordinator: AveThermostatCoordinator = hass.data[DOMAIN][entry.entry_id]
 
+    def _add_device(device: AveThermostatDevice) -> None:
+        async_add_entities([AveDisplaySelect(coordinator, device)])
+
+    coordinator.register_platform_callback("select", _add_device)
+
+
+class AveDisplaySelect(SelectEntity):
     _attr_has_entity_name = True
-    _attr_name = "Stagione"
-    _attr_icon = "mdi:sun-snowflake-variant"
-    _attr_options = ["Inverno", "Estate"]
-    _attr_entity_category = EntityCategory.CONFIG
-
-    def __init__(self, coordinator):
-        self._coord = coordinator
-        self._attr_unique_id = f"{coordinator.plant_id}_{coordinator.serial_prefix}_season"
-        self._attr_device_info = coordinator.device_info
-
-    async def async_added_to_hass(self):
-        self._coord.register_listener(self.async_write_ha_state)
-
-    @property
-    def current_option(self) -> str:
-        return self._coord.season
-
-    async def async_select_option(self, option: str):
-        await self._coord.send_program_flags(season=option)
-
-
-class AveViewModeSelect(SelectEntity):
-    """Selettore contenuto schermo standby (Spento / Umidità / Ora / Data)."""
-
-    _attr_has_entity_name = True
-    _attr_name = "Schermo Standby"
-    _attr_icon = "mdi:monitor-dashboard"
+    _attr_name = "Display Standby"
+    _attr_icon = "mdi:monitor-eye"
     _attr_options = ["Spento", "Umidità", "Ora", "Data"]
-    _attr_entity_category = EntityCategory.CONFIG
 
-    def __init__(self, coordinator):
+    def __init__(
+        self, coordinator: AveThermostatCoordinator, device: AveThermostatDevice
+    ) -> None:
         self._coord = coordinator
-        self._attr_unique_id = f"{coordinator.plant_id}_{coordinator.serial_prefix}_view_mode"
-        self._attr_device_info = coordinator.device_info
+        self._dev = device
+        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_view_mode"
+        self._attr_device_info = device.device_info
 
-    async def async_added_to_hass(self):
-        self._coord.register_listener(self.async_write_ha_state)
+    async def async_added_to_hass(self) -> None:
+        self._dev.register_listener(self.async_write_ha_state)
 
     @property
     def current_option(self) -> str:
-        return self._coord.view_mode
+        return self._dev.view_mode
 
-    async def async_select_option(self, option: str):
-        await self._coord.send_mode_and_view(view_mode=option)
-
+    async def async_select_option(self, option: str) -> None:
+        await self._coord.send_mode_and_view(self._dev, view_mode=option)
