@@ -1,8 +1,10 @@
-"""Switch Blocco bambini per il termostato AVE."""
+"""Switch Blocco bambini per il termostato AVE con ripristino stato."""
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
 from .coordinator import AveThermostatCoordinator, AveThermostatDevice
@@ -20,7 +22,7 @@ async def async_setup_entry(
     coordinator.register_platform_callback("switch", _add_device)
 
 
-class AveChildLockSwitch(SwitchEntity):
+class AveChildLockSwitch(SwitchEntity, RestoreEntity):
     """Blocco tasti locale sul termostato (child lock)."""
 
     _attr_has_entity_name = True
@@ -36,6 +38,14 @@ class AveChildLockSwitch(SwitchEntity):
         self._attr_device_info = device.device_info
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._dev.child_lock = last_state.state == STATE_ON
+            if self._dev.child_lock:
+                self._dev.flags_byte |= 0x02
+            else:
+                self._dev.flags_byte &= ~0x02
         self._dev.register_listener(self.async_write_ha_state)
 
     @property
