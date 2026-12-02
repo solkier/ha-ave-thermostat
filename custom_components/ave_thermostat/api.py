@@ -5,11 +5,13 @@ import time
 import urllib.parse
 import aiohttp
 
-from .const import AVE_API_URL, AVE_BASE_URL, AVE_HASH_SALT
-
 _LOGGER = logging.getLogger(__name__)
 
-UI_URL = f"{AVE_BASE_URL}/sinottico2.0/UI/"
+AVE_BASE_URL = "https://avecloud.ave.it"
+AVE_API_URL = "https://ave.it"
+AVE_HASH_SALT = "insquintalepklutiscufurnuax"
+UI_URL = "https://ave.it"
+
 
 DEFAULT_HEADERS = {
     "User-Agent": (
