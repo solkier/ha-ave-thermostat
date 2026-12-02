@@ -1,7 +1,8 @@
 """Coordinatore WebSocket AVE Cloud con dispositivo unico unificato."""
 import asyncio
 import logging
-from typing import Any, Callable
+import ssl
+from typing import Callable
 
 import aiohttp
 
@@ -9,10 +10,25 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .api import AveCloudAPI, build_ws_frame
-from .const import DOMAIN, VIEW_MAP, VIEW_REVERSE
+from .const import AVE_MAIN_URL, AVE_WS_URL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+VIEW_REVERSE = {
+    "Temperatura ambiente": 0,
+    "Temperatura impostata": 1,
+    "Umidità relativa": 2,
+    "Data e ora": 3,
+}
+
+
+def build_ws_frame(cmd: str, params: list[str] | None = None) -> bytes:
+    """Costruisce un frame binario per il WebSocketService AVE."""
+    parts = [cmd]
+    if params:
+        parts.extend(params)
+    payload = "\x1d".join(parts)
+    return f"\x02{payload}\x03\x04".encode("latin1")
 
 
 class AveThermostatDevice:
@@ -53,7 +69,6 @@ class AveThermostatDevice:
             name=self.name,
             manufacturer="AVE",
             model="DOMINA Smart IoT Thermostat",
-            via_device=(DOMAIN, self.plant_id),
         )
 
     def register_listener(self, callback: Callable[[], None]) -> None:
@@ -70,31 +85,31 @@ class AveThermostatCoordinator:
         self,
         hass: HomeAssistant,
         username: str,
-        password: str,
-        plant_id: str | None = None,
+        userparam: str,
+        plant_id: str,
+        plant_name: str | None = None,
         step: float = 0.5,
     ) -> None:
         self.hass = hass
-        self.username = username
-        self.password = password
-        self.plant_id = plant_id
+        self.username = username.strip().lower()
+        self.userparam = userparam
+        self.plant_id = str(plant_id)
+        self.plant_name = plant_name or f"Termostato {self.plant_id}"
         self.step = step
 
         self.session = async_get_clientsession(hass)
-        self.api = AveCloudAPI(self.session)
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._listen_task: asyncio.Task | None = None
         self._poll_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
 
         self.devices: dict[str, AveThermostatDevice] = {}
-        self.discovered_names: dict[str, str] = {}
         self._platform_callbacks: dict[str, Callable[[AveThermostatDevice], None]] = {}
 
     def register_platform_callback(
         self, platform: str, callback: Callable[[AveThermostatDevice], None]
     ) -> None:
-        """Registra una piattaforma per ricevere il dispositivo scoperto."""
+        """Registra una piattaforma per ricevere il dispositivo unificato."""
         self._platform_callbacks[platform] = callback
         for device in self.devices.values():
             callback(device)
@@ -102,9 +117,7 @@ class AveThermostatCoordinator:
     def _get_or_create_device(self, key: str = "MAIN") -> AveThermostatDevice:
         """Recupera o crea l'unico dispositivo termostato unificato."""
         if key not in self.devices:
-            plant_key = self.plant_id or "default"
-            name = next(iter(self.discovered_names.values()), "Termostato AVE")
-            device = AveThermostatDevice(plant_key, "0101", name)
+            device = AveThermostatDevice(self.plant_id, "0101", self.plant_name)
             self.devices[key] = device
             _LOGGER.info("Termostato AVE unificato creato: %s", device.name)
             for cb in self._platform_callbacks.values():
@@ -127,34 +140,44 @@ class AveThermostatCoordinator:
         if self._poll_task:
             self._poll_task.cancel()
 
+    async def _authenticate_ws_session(self) -> bool:
+        """Effettua il login sul portale /Main per ottenere i cookie di sessione WS."""
+        form_data = {
+            "username": self.username,
+            "userparam": self.userparam,
+            "impianto": self.plant_id,
+        }
+        try:
+            async with self.session.post(
+                AVE_MAIN_URL,
+                data=form_data,
+                ssl=False,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                return resp.status in (200, 302)
+        except Exception as err:
+            _LOGGER.error("Errore autenticazione sessione WebSocket AVE: %s", err)
+            return False
+
     async def _ws_loop(self) -> None:
         """Loop di connessione e riconnessione automatica al WebSocket AVE."""
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
         while not self._stop_event.is_set():
             try:
-                if not await self.api.login(self.username, self.password):
-                    _LOGGER.error("Login AVE Cloud fallito, riprovo tra 60s")
-                    await asyncio.sleep(60)
-                    continue
-
-                plants = await self.api.get_plants()
-                if not plants:
-                    _LOGGER.error("Nessun impianto trovato su AVE Cloud")
-                    await asyncio.sleep(60)
-                    continue
-
-                plant = next(
-                    (p for p in plants if str(p.get("id")) == str(self.plant_id)),
-                    plants[0],
-                )
-                self.plant_id = str(plant["id"])
-                ws_url, subprotocol = await self.api.get_ws_credentials(self.plant_id)
-
+                await self._authenticate_ws_session()
                 _LOGGER.info("Connessione al WebSocket AVE per impianto %s", self.plant_id)
+
                 async with self.session.ws_connect(
-                    ws_url, protocols=[subprotocol], heartbeat=20
+                    AVE_WS_URL,
+                    protocols=["ave-protocol", "binary", "chat"],
+                    ssl=ssl_ctx,
+                    heartbeat=20,
                 ) as ws:
                     self._ws = ws
-                    await self._send_initial_discovery()
+                    await self._send_initial_handshake()
 
                     async for msg in ws:
                         if self._stop_event.is_set():
@@ -180,21 +203,23 @@ class AveThermostatCoordinator:
             if not self._stop_event.is_set():
                 await asyncio.sleep(15)
 
-    async def _send_initial_discovery(self) -> None:
-        """Invia i comandi iniziali di interrogazione dispositivi/stanze all'impianto."""
+    async def _send_initial_handshake(self) -> None:
+        """Invia l'handshake di autenticazione impianto e richiesta stato iniziale."""
         if not self._ws or self._ws.closed:
             return
         try:
-            await self._ws.send_bytes(build_ws_frame("IOT", ["DL"]))
+            await self._ws.send_bytes(
+                build_ws_frame("AUTH", [self.username, self.userparam, self.plant_id])
+            )
             await asyncio.sleep(0.5)
-            await self._ws.send_bytes(build_ws_frame("IOT", ["GC"]))
+            await self._ws.send_bytes(build_ws_frame("IOT", ["DL"]))
             await asyncio.sleep(0.5)
             await self._ws.send_bytes(build_ws_frame("ABM", ["B8090101FF01000000"]))
         except Exception as err:
-            _LOGGER.debug("Errore invio discovery iniziale: %s", err)
+            _LOGGER.debug("Errore invio handshake AVE: %s", err)
 
     async def _poll_loop(self) -> None:
-        """Richiede periodicamente lo stato del termostato per mantenere i valori freschi."""
+        """Richiede periodicamente lo stato del termostato."""
         while not self._stop_event.is_set():
             await asyncio.sleep(60)
             if self._ws and not self._ws.closed:
@@ -225,12 +250,6 @@ class AveThermostatCoordinator:
         cmd = parts[0].decode("latin1").upper()
         if cmd not in ("ABM", "IOT"):
             return
-
-        if cmd == "IOT" and len(parts) >= 3:
-            sub = parts[1].decode("latin1").upper()
-            if sub in ("DL", "GC"):
-                self._parse_discovery_frame(parts[2:])
-                return
 
         hex_data = parts[-1].decode("ascii", errors="ignore").upper()
         if len(hex_data) < 16:
@@ -293,22 +312,6 @@ class AveThermostatCoordinator:
         if updated:
             device.notify()
 
-    def _parse_discovery_frame(self, fields: list[bytes]) -> None:
-        """Estrae eventuali nomi stanza/termostato dai frame IOT DL/GC."""
-        try:
-            decoded = [f.decode("latin1", errors="ignore").strip() for f in fields]
-            for i, token in enumerate(decoded):
-                if len(token) == 4 and all(c in "0123456789ABCDEFabcdef" for c in token):
-                    addr = token.upper()
-                    if i + 1 < len(decoded) and len(decoded[i + 1]) > 1:
-                        label = decoded[i + 1]
-                        self.discovered_names[addr] = label
-                        if "MAIN" in self.devices:
-                            self.devices["MAIN"].name = label
-                            self.devices["MAIN"].notify()
-        except Exception as err:
-            _LOGGER.debug("Parsing discovery frame non riuscito: %s", err)
-
     async def _send_abm(self, hex_payload: str) -> None:
         """Invia un pacchetto ABM sul bus AVEbus tramite WebSocket."""
         if not self._ws or self._ws.closed:
@@ -335,7 +338,7 @@ class AveThermostatCoordinator:
         window_control: bool | None = None,
         night_reduction: bool | None = None,
     ) -> None:
-        """Aggiorna i flag operativi (ON/OFF, Stagione, Blocco tasti, Finestra, Riduzione)."""
+        """Aggiorna i flag operativi (ON/OFF, Stagione, Blocco tasti)."""
         flags = device.flags_byte
         if is_on is not None:
             flags = (flags & ~0x04) if is_on else (flags | 0x04)
@@ -346,12 +349,6 @@ class AveThermostatCoordinator:
         if child_lock is not None:
             flags = (flags | 0x02) if child_lock else (flags & ~0x02)
             device.child_lock = child_lock
-        if window_control is not None:
-            flags = (flags | 0x08) if window_control else (flags & ~0x08)
-            device.window_control = window_control
-        if night_reduction is not None:
-            flags = (flags | 0x40) if night_reduction else (flags & ~0x40)
-            device.night_reduction = night_reduction
 
         device.flags_byte = flags
         payload = f"{device.cmd_params_prefix}{flags:02X}{device.splits_byte:02X}0000"
@@ -365,7 +362,7 @@ class AveThermostatCoordinator:
         function_mode: str | None = None,
         display_view: str | None = None,
     ) -> None:
-        """Imposta modalità di funzionamento (Manuale/Automatico/Assente) o vista display."""
+        """Imposta modalità di funzionamento (Manuale/Automatico/Assente)."""
         if function_mode is not None:
             device.function_mode = function_mode
         if display_view is not None:
