@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .api import AveCloudApi, build_ws_frame
+from .api import AveCloudAPI, build_ws_frame
 from .const import DOMAIN, VIEW_MAP, VIEW_REVERSE
 
 _LOGGER = logging.getLogger(__name__)
