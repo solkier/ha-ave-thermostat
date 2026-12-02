@@ -3,7 +3,7 @@
 DOMAIN = "ave_thermostat"
 PLATFORMS = ["climate", "sensor", "switch", "binary_sensor"]
 
-AVE_BASE_URL = "avecloud.ave.it"
+AVE_BASE_URL = "https://ave.it"
 AVE_API_URL = "https://ave.it/sinottico2.0/API/getinfo.php"
 AVE_MAIN_URL = "https://ave.it/Main"
 AVE_WS_URL = "wss://avecloud.ave.it/WebSocketService"
