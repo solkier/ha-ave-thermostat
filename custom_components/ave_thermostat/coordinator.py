@@ -81,7 +81,7 @@ class AveThermostatCoordinator:
         self.step = step
 
         self.session = async_get_clientsession(hass)
-        self.api = AveCloudApi(self.session)
+        self.api = AveCloudAPI(self.session)
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._listen_task: asyncio.Task | None = None
         self._poll_task: asyncio.Task | None = None
