@@ -50,7 +50,7 @@ class AveThermostatDevice:
     target_temperature: float | None = None
     current_humidity: int | None = None
     cpu_temperature: int | None = None
-    is_on: bool = False
+    is_on: bool = True
     child_lock: bool = False
     night_reduction: bool = False
     window_control: bool = False
@@ -59,7 +59,7 @@ class AveThermostatDevice:
     function_mode: str = "Manuale"
     view_mode: str = "Umidità"
     cmd_params_prefix: str = "68190101C099003A01010B01010205000005321E0003"
-    flags_byte: int = 0x15
+    flags_byte: int = 0x11
     splits_byte: int = 0x00
     listeners: list[Callable[[], None]] = field(default_factory=list)
 
@@ -194,11 +194,6 @@ class AveThermostatCoordinator:
                     await ws.send_bytes(build_ws_frame("IOT", "GP"))
                     await asyncio.sleep(0.2)
                     await ws.send_bytes(build_ws_frame("IOT", "DL"))
-                    await asyncio.sleep(0.3)
-                    read_body = "10090101C0990000"
-                    await ws.send_str(
-                        build_ws_frame("ABM", read_body + build_crc_avebus(read_body)).decode("latin1")
-                    )
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
@@ -291,6 +286,12 @@ class AveThermostatCoordinator:
             rev_mode = {0: "Automatico", 1: "Manuale", 2: "Assente"}
             if mode_byte in rev_mode:
                 device.function_mode = rev_mode[mode_byte]
+            state_byte = int(hex_data[40:42], 16)
+            device.is_on = not bool(state_byte & 0x04)
+            if device.is_on:
+                device.flags_byte &= ~0x04
+            else:
+                device.flags_byte |= 0x04
             updated = True
 
         elif hex_data.startswith("6819"):
