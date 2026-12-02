@@ -9,8 +9,8 @@ from .const import AVE_HASH_SALT
 
 _LOGGER = logging.getLogger(__name__)
 
-API_URL = "https://ave.it"
-UI_URL = "https://ave.it"
+API_URL = "avecloud.ave.it"
+UI_URL = "avecloud.ave.it"
 
 DEFAULT_HEADERS = {
     "User-Agent": (
