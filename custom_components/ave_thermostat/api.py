@@ -5,9 +5,12 @@ import time
 import urllib.parse
 import aiohttp
 
-from .const import AVE_API_URL, AVE_BASE_URL, AVE_HASH_SALT
+from .const import AVE_HASH_SALT
 
 _LOGGER = logging.getLogger(__name__)
+
+API_URL = "https://ave.it"
+UI_URL = "https://ave.it"
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -15,9 +18,9 @@ DEFAULT_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     ),
     "Accept": "*/*",
-    "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Content-Type": "json",
     "X-Requested-With": "XMLHttpRequest",
-    "Referer": f"{AVE_BASE_URL}/sinottico2.0/UI/",
+    "Referer": UI_URL,
 }
 
 
@@ -49,27 +52,13 @@ class AveCloudApiClient:
         self.email = email.strip().lower()
         self.userparam = compute_userparam(self.email, password)
 
-    async def _init_session(self) -> None:
-        """Apre la pagina UI per inizializzare eventuali cookie del gateway AVE."""
-        try:
-            async with self._session.get(
-                f"{AVE_BASE_URL}/sinottico2.0/UI/",
-                headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]},
-                ssl=False,
-                timeout=aiohttp.ClientTimeout(total=10),
-            ):
-                pass
-        except Exception:
-            pass
-
     async def async_validate_login(self) -> bool:
         """Verifica le credenziali tramite command=checkuser2."""
-        await self._init_session()
         ts = int(time.time() * 1000)
         h = compute_request_hash(self.userparam, ts)
         email_enc = urllib.parse.quote(self.email, safe="@.")
         url = (
-            f"{AVE_API_URL}?command=checkuser2"
+            f"{API_URL}?command=checkuser2"
             f"&email={email_enc}&ts={ts}&hash={h}&_={ts - 2000}"
         )
 
@@ -78,11 +67,18 @@ class AveCloudApiClient:
                 url,
                 headers=DEFAULT_HEADERS,
                 ssl=False,
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 text = await resp.text()
                 if resp.status != 200:
-                    _LOGGER.error("AVE Cloud checkuser2 HTTP %s: %s", resp.status, text[:200])
+                    _LOGGER.error(
+                        "AVE Cloud checkuser2 URL=%s HTTP=%s Location=%s Body=%s",
+                        resp.url,
+                        resp.status,
+                        resp.headers.get("Location"),
+                        text[:150],
+                    )
                     raise AveConnectionError(f"HTTP {resp.status}")
                 data = await resp.json(content_type=None)
         except AveConnectionError:
@@ -101,23 +97,30 @@ class AveCloudApiClient:
         h = compute_request_hash(self.userparam, ts)
         email_enc = urllib.parse.quote(self.email, safe="@.")
         url = (
-            f"{AVE_API_URL}?command=listext4"
+            f"{API_URL}?command=listext4"
             f"&email={email_enc}&ts={ts}&hash={h}&_={ts - 10}"
         )
         headers = {
             **DEFAULT_HEADERS,
-            "Referer": f"{AVE_BASE_URL}/sinottico2.0/UI/listImpianti.php",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Referer": f"{UI_URL}listImpianti.php",
         }
         try:
             async with self._session.get(
                 url,
                 headers=headers,
                 ssl=False,
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 text = await resp.text()
                 if resp.status != 200:
-                    _LOGGER.error("AVE Cloud listext4 HTTP %s: %s", resp.status, text[:200])
+                    _LOGGER.error(
+                        "AVE Cloud listext4 URL=%s HTTP=%s Body=%s",
+                        resp.url,
+                        resp.status,
+                        text[:150],
+                    )
                     raise AveConnectionError(f"HTTP {resp.status}")
                 data = await resp.json(content_type=None)
         except AveConnectionError:
