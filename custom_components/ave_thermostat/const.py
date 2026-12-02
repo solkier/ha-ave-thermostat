@@ -1,7 +1,7 @@
 """Costanti per l'integrazione AVE Cloud Smart Thermostat."""
 
 DOMAIN = "ave_thermostat"
-PLATFORMS = ["climate", "sensor", "switch", "binary_sensor", "select"]
+PLATFORMS = ["climate", "sensor", "switch"]
 
 AVE_HOST = "avecloud" + ".ave.it"
 AVE_BASE_URL = "https://" + AVE_HOST
