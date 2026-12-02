@@ -1,1 +1,31 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connetti AVE Cloud",
+        "description": "Inserisci le credenziali del tuo account AVE Cloud. L'integrazione rileverà automaticamente gli impianti e i termostati associati.",
+        "data": {
+          "email": "Email AVE Cloud",
+          "password": "Password"
+        }
+      },
+      "select_plant": {
+        "title": "Seleziona Impianto IoT",
+        "description": "Sono stati trovati più impianti IoT sul tuo account. Scegli quale importare:",
+        "data": {
+          "plant_id": "Impianto"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Email o password non validi.",
+      "cannot_connect": "Impossibile contattare i server AVE Cloud.",
+      "no_iot_plants": "Nessun impianto IoT (Tipo 3) trovato su questo account.",
+      "unknown": "Errore imprevisto durante la configurazione."
+    },
+    "abort": {
+      "already_configured": "Questo impianto AVE Cloud è già configurato."
+    }
+  }
+}
 
