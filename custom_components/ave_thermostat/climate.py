@@ -1,4 +1,4 @@
-"""Entità Climate automatica con ripristino stato al riavvio."""
+"""Entità Climate automatica sincronizzata in tempo reale con AVE Cloud."""
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
@@ -8,7 +8,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
 from .coordinator import AveThermostatCoordinator, AveThermostatDevice
@@ -26,7 +25,7 @@ async def async_setup_entry(
     coordinator.register_platform_callback("climate", _add_device)
 
 
-class AveClimateEntity(ClimateEntity, RestoreEntity):
+class AveClimateEntity(ClimateEntity):
     """Termostato principale AVE DOMINA Smart IoT."""
 
     _attr_has_entity_name = True
@@ -53,22 +52,6 @@ class AveClimateEntity(ClimateEntity, RestoreEntity):
         self._attr_target_temperature_step = coordinator.step
 
     async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
-        last_state = await self.async_get_last_state()
-        if last_state is not None:
-            if last_state.state == HVACMode.OFF:
-                self._dev.is_on = False
-                self._dev.flags_byte |= 0x04
-            elif last_state.state in (HVACMode.HEAT, HVACMode.COOL):
-                self._dev.is_on = True
-                self._dev.flags_byte &= ~0x04
-                self._dev.season = (
-                    "Estate" if last_state.state == HVACMode.COOL else "Inverno"
-                )
-            if (
-                preset := last_state.attributes.get("preset_mode")
-            ) in self._attr_preset_modes:
-                self._dev.function_mode = preset
         self._dev.register_listener(self.async_write_ha_state)
         self.async_write_ha_state()
 
