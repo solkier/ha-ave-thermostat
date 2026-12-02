@@ -5,12 +5,11 @@ import time
 import urllib.parse
 import aiohttp
 
-from .const import AVE_HASH_SALT
+from .const import AVE_API_URL, AVE_BASE_URL, AVE_HASH_SALT
 
 _LOGGER = logging.getLogger(__name__)
 
-API_URL = "avecloud.ave.it"
-UI_URL = "avecloud.ave.it"
+UI_URL = f"{AVE_BASE_URL}/sinottico2.0/UI/"
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -58,7 +57,7 @@ class AveCloudApiClient:
         h = compute_request_hash(self.userparam, ts)
         email_enc = urllib.parse.quote(self.email, safe="@.")
         url = (
-            f"{API_URL}?command=checkuser2"
+            f"{AVE_API_URL}?command=checkuser2"
             f"&email={email_enc}&ts={ts}&hash={h}&_={ts - 2000}"
         )
 
@@ -97,7 +96,7 @@ class AveCloudApiClient:
         h = compute_request_hash(self.userparam, ts)
         email_enc = urllib.parse.quote(self.email, safe="@.")
         url = (
-            f"{API_URL}?command=listext4"
+            f"{AVE_API_URL}?command=listext4"
             f"&email={email_enc}&ts={ts}&hash={h}&_={ts - 10}"
         )
         headers = {
