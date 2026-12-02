@@ -5,11 +5,11 @@ import time
 import urllib.parse
 import aiohttp
 
+from .const import AVE_API_URL, AVE_BASE_URL, AVE_HASH_SALT
+
 _LOGGER = logging.getLogger(__name__)
 
-CLOUD_API = "https://ave.it"
-CLOUD_UI = "https://ave.it"
-SALT = "insquintalepklutiscufurnuax"
+UI_URL = AVE_BASE_URL + "/sinottico2.0/UI/"
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -19,30 +19,32 @@ DEFAULT_HEADERS = {
     "Accept": "*/*",
     "Content-Type": "json",
     "X-Requested-With": "XMLHttpRequest",
-    "Referer": CLOUD_UI,
+    "Referer": UI_URL,
 }
 
 
 def compute_userparam(email: str, password: str) -> str:
+    """Calcola userparam = SHA256(email_minuscola + password)."""
     raw = f"{email.strip().lower()}{password}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 def compute_request_hash(userparam: str, ts_ms: int) -> str:
-    raw = f"{userparam}|{ts_ms}|{SALT}".encode("utf-8")
+    """Calcola l'hash di firma richiesto dalle API AVE Cloud."""
+    raw = f"{userparam}|{ts_ms}|{AVE_HASH_SALT}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 class AveAuthError(Exception):
-    """Credenziali non valide."""
+    """Credenziali non valide o account disabilitato."""
 
 
 class AveConnectionError(Exception):
-    """Errore di connessione."""
+    """Errore di connessione ai server AVE Cloud."""
 
 
 class AveCloudApiClient:
-    """Client AVE Cloud."""
+    """Gestisce login e lista impianti su AVE Cloud."""
 
     def __init__(self, session: aiohttp.ClientSession, email: str, password: str) -> None:
         self._session = session
@@ -50,11 +52,12 @@ class AveCloudApiClient:
         self.userparam = compute_userparam(self.email, password)
 
     async def async_validate_login(self) -> bool:
+        """Verifica le credenziali tramite command=checkuser2."""
         ts = int(time.time() * 1000)
         h = compute_request_hash(self.userparam, ts)
         email_enc = urllib.parse.quote(self.email, safe="@.")
         url = (
-            f"{CLOUD_API}?command=checkuser2"
+            f"{AVE_API_URL}?command=checkuser2"
             f"&email={email_enc}&ts={ts}&hash={h}&_={ts - 2000}"
         )
 
@@ -82,17 +85,18 @@ class AveCloudApiClient:
         return True
 
     async def async_get_iot_plants(self) -> list[dict]:
+        """Scarica tutti gli impianti dell'utente e filtra quelli IoT (Tipo == 3)."""
         ts = int(time.time() * 1000)
         h = compute_request_hash(self.userparam, ts)
         email_enc = urllib.parse.quote(self.email, safe="@.")
         url = (
-            f"{CLOUD_API}?command=listext4"
+            f"{AVE_API_URL}?command=listext4"
             f"&email={email_enc}&ts={ts}&hash={h}&_={ts - 10}"
         )
         headers = {
             **DEFAULT_HEADERS,
             "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Referer": f"{CLOUD_UI}listImpianti.php",
+            "Referer": UI_URL + "listImpianti.php",
         }
         try:
             async with self._session.get(
