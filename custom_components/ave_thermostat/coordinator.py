@@ -59,7 +59,7 @@ class AveThermostatDevice:
     function_mode: str = "Manuale"
     view_mode: str = "Umidità"
     cmd_params_prefix: str = "68190101C099003A01010B01010205000005321E0003"
-    flags_byte: int = 0x10
+    flags_byte: int = 0x11
     splits_byte: int = 0x00
     listeners: list[Callable[[], None]] = field(default_factory=list)
 
@@ -261,18 +261,12 @@ class AveThermostatCoordinator:
         updated = False
 
         if hex_data.startswith("B809FF01"):
-            real_id = hex_data[8:12]
-            if real_id not in ("0000", "FFFF", "FF01"):
-                device.device_id = real_id
             val = int(hex_data[12:16], 16) / 10.0
             if 0.0 <= val <= 50.0:
                 device.current_temperature = val
                 updated = True
 
         elif hex_data.startswith("781D"):
-            real_id = hex_data[4:8]
-            if real_id not in ("0000", "FFFF", "FF01"):
-                device.device_id = real_id
             t_val = int(hex_data[22:26], 16) / 10.0
             h_val = int(hex_data[26:28], 16)
             sp_val = int(hex_data[28:32], 16) / 10.0
@@ -288,10 +282,15 @@ class AveThermostatCoordinator:
             val = int(hex_data[42:46], 16) / 10.0
             if 5.0 <= val <= 40.0:
                 device.target_temperature = val
+            mode_byte = int(hex_data[22:24], 16)
+            rev_mode = {0: "Automatico", 1: "Manuale", 2: "Assente"}
+            if mode_byte in rev_mode:
+                device.function_mode = rev_mode[mode_byte]
             updated = True
 
         elif hex_data.startswith("6819"):
-            device.cmd_params_prefix = hex_data[:44]
+            if hex_data.startswith("68190101C099"):
+                device.cmd_params_prefix = hex_data[:44]
             flags = int(hex_data[-8:-6], 16)
             device.flags_byte = flags
             device.splits_byte = int(hex_data[-6:-4], 16)
@@ -369,7 +368,7 @@ class AveThermostatCoordinator:
 
         f_code = mode_map.get(device.function_mode, 1)
         v_code = 0x80 | view_map.get(device.view_mode, 1)
-        avebus_body = f"7812{device.device_id}C00156430001003A{f_code:02X}{v_code:02X}00000000"
+        avebus_body = f"78120101C056430001003A{f_code:02X}{v_code:02X}00000000"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
         device.notify()
@@ -382,7 +381,7 @@ class AveThermostatCoordinator:
         await asyncio.sleep(0.2)
 
         temp_int = int(round(temp * 10))
-        avebus_body = f"1009{device.device_id}C063{temp_int:04X}"
+        avebus_body = f"10090101C063{temp_int:04X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
         device.target_temperature = temp
