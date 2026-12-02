@@ -1,35 +1,40 @@
+"""Sensore binario automatico per stato finestra aperta."""
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-DOMAIN = "ave_thermostat"
+from .const import DOMAIN
+from .coordinator import AveThermostatCoordinator, AveThermostatDevice
 
 
-async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Configura il sensore binario finestra aperta."""
-    coord = hass.data[DOMAIN]
-    async_add_entities([AveWindowBinarySensor(coord)])
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    coordinator: AveThermostatCoordinator = hass.data[DOMAIN][entry.entry_id]
+
+    def _add_device(device: AveThermostatDevice) -> None:
+        async_add_entities([AveWindowBinarySensor(device)])
+
+    coordinator.register_platform_callback("binary_sensor", _add_device)
 
 
 class AveWindowBinarySensor(BinarySensorEntity):
-    """Stato rilevamento finestra aperta."""
-
     _attr_has_entity_name = True
     _attr_name = "Finestra"
     _attr_device_class = BinarySensorDeviceClass.WINDOW
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(self, coordinator):
-        self._coord = coordinator
-        self._attr_unique_id = f"{coordinator.plant_id}_{coordinator.serial_prefix}_window"
-        self._attr_device_info = coordinator.device_info
+    def __init__(self, device: AveThermostatDevice) -> None:
+        self._dev = device
+        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_window_open"
+        self._attr_device_info = device.device_info
 
-    async def async_added_to_hass(self):
-        self._coord.register_listener(self.async_write_ha_state)
+    async def async_added_to_hass(self) -> None:
+        self._dev.register_listener(self.async_write_ha_state)
 
     @property
     def is_on(self) -> bool:
-        return self._coord.window_open
-
+        return self._dev.window_open
