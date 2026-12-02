@@ -196,6 +196,20 @@ class AveThermostatCoordinator:
                     await ws.send_bytes(build_ws_frame("IOT", "DL"))
                     await asyncio.sleep(0.2)
                     await ws.send_bytes(build_ws_frame("IOT", "TT"))
+                    await asyncio.sleep(0.3)
+
+                    # Richiesta ufficiale PARAMETERS_DISCOVERY (Frame 43 -> risposta 6819)
+                    disc_body = "68080101C08900"
+                    await ws.send_str(
+                        build_ws_frame("ABM", disc_body + build_crc_avebus(disc_body)).decode("latin1")
+                    )
+                    await asyncio.sleep(0.2)
+
+                    # Richiesta ufficiale READ_TEMPERATURE (Frame 45)
+                    temp_body = "C0070101C037"
+                    await ws.send_str(
+                        build_ws_frame("ABM", temp_body + build_crc_avebus(temp_body)).decode("latin1")
+                    )
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
