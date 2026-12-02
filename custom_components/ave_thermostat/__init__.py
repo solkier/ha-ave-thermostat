@@ -1,34 +1,45 @@
+"""Inizializzazione dell'integrazione AVE Cloud Smart Thermostat."""
 import logging
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_EMAIL
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.discovery import async_load_platform
 
+from .const import (
+    CONF_PLANT_ID,
+    CONF_PLANT_NAME,
+    CONF_STEP,
+    CONF_USERPARAM,
+    DEFAULT_STEP,
+    DOMAIN,
+    PLATFORMS,
+)
 from .coordinator import AveThermostatCoordinator
 
 _LOGGER = logging.getLogger(__name__)
-DOMAIN = "ave_thermostat"
-PLATFORMS = ["climate", "switch", "select", "sensor", "binary_sensor"]
 
 
-async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Inizializza l'integrazione AVE Thermostat e il coordinatore WebSocket unico."""
-    conf = config.get(DOMAIN)
-    if conf is None:
-        return True
-
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Configura AVE Cloud da una ConfigEntry."""
     coordinator = AveThermostatCoordinator(
         hass=hass,
-        username=conf["username"],
-        userparam=conf["userparam"],
-        plant_id=conf["plant_id"],
-        serial_prefix=conf.get("serial", "10090101C06300"),
-        step=float(conf.get("step", 0.1)),
+        username=entry.data[CONF_EMAIL],
+        userparam=entry.data[CONF_USERPARAM],
+        plant_id=entry.data[CONF_PLANT_ID],
+        plant_name=entry.data.get(CONF_PLANT_NAME, entry.data[CONF_PLANT_ID]),
+        step=float(entry.data.get(CONF_STEP, DEFAULT_STEP)),
     )
-    hass.data[DOMAIN] = coordinator
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await coordinator.async_start()
 
-    for platform in PLATFORMS:
-        hass.async_create_task(
-            async_load_platform(hass, platform, DOMAIN, {}, config)
-        )
-
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Scarica l'integrazione e chiude il WebSocket."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        coordinator: AveThermostatCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        await coordinator.async_stop()
+    return unload_ok
