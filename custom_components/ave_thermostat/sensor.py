@@ -1,4 +1,4 @@
-"""Sensori automatici per ogni termostato AVE rilevato."""
+"""Sensori automatici per Temperatura e Umidità del termostato AVE."""
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -16,21 +16,23 @@ from .coordinator import AveThermostatCoordinator, AveThermostatDevice
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
+    """Configura i sensori per il termostato rilevato."""
     coordinator: AveThermostatCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     def _add_device(device: AveThermostatDevice) -> None:
         async_add_entities(
             [
-                AveTempSensor(device),
+                AveTemperatureSensor(device),
                 AveHumiditySensor(device),
-                AveCpuTempSensor(device),
             ]
         )
 
     coordinator.register_platform_callback("sensor", _add_device)
 
 
-class _BaseAveSensor(SensorEntity):
+class AveBaseSensor(SensorEntity):
+    """Classe base per i sensori AVE."""
+
     _attr_has_entity_name = True
     _attr_state_class = SensorStateClass.MEASUREMENT
 
@@ -42,21 +44,25 @@ class _BaseAveSensor(SensorEntity):
         self._dev.register_listener(self.async_write_ha_state)
 
 
-class AveTempSensor(_BaseAveSensor):
+class AveTemperatureSensor(AveBaseSensor):
+    """Temperatura ambiente misurata."""
+
     _attr_name = "Temperatura"
     _attr_device_class = SensorDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
     def __init__(self, device: AveThermostatDevice) -> None:
         super().__init__(device)
-        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_temp"
+        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_temperature"
 
     @property
-    def native_value(self):
+    def native_value(self) -> float | None:
         return self._dev.current_temperature
 
 
-class AveHumiditySensor(_BaseAveSensor):
+class AveHumiditySensor(AveBaseSensor):
+    """Umidità relativa misurata."""
+
     _attr_name = "Umidità"
     _attr_device_class = SensorDeviceClass.HUMIDITY
     _attr_native_unit_of_measurement = PERCENTAGE
@@ -66,20 +72,5 @@ class AveHumiditySensor(_BaseAveSensor):
         self._attr_unique_id = f"{device.plant_id}_{device.device_id}_humidity"
 
     @property
-    def native_value(self):
+    def native_value(self) -> int | None:
         return self._dev.current_humidity
-
-
-class AveCpuTempSensor(_BaseAveSensor):
-    _attr_name = "Temperatura CPU"
-    _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_entity_registry_enabled_default = False
-
-    def __init__(self, device: AveThermostatDevice) -> None:
-        super().__init__(device)
-        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_cpu_temp"
-
-    @property
-    def native_value(self):
-        return self._dev.cpu_temperature
