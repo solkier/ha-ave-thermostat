@@ -1,89 +1,85 @@
+"""Sensori automatici per ogni termostato AVE rilevato."""
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfTemperature
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-DOMAIN = "ave_thermostat"
-
-
-async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Configura i sensori del termostato AVE."""
-    coord = hass.data[DOMAIN]
-    async_add_entities(
-        [
-            AveTemperatureSensor(coord),
-            AveHumiditySensor(coord),
-            AveCpuTempSensor(coord),
-        ]
-    )
+from .const import DOMAIN
+from .coordinator import AveThermostatCoordinator, AveThermostatDevice
 
 
-class AveTemperatureSensor(SensorEntity):
-    """Sensore Temperatura ambiente."""
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    coordinator: AveThermostatCoordinator = hass.data[DOMAIN][entry.entry_id]
 
+    def _add_device(device: AveThermostatDevice) -> None:
+        async_add_entities(
+            [
+                AveTempSensor(device),
+                AveHumiditySensor(device),
+                AveCpuTempSensor(device),
+            ]
+        )
+
+    coordinator.register_platform_callback("sensor", _add_device)
+
+
+class _BaseAveSensor(SensorEntity):
     _attr_has_entity_name = True
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, device: AveThermostatDevice) -> None:
+        self._dev = device
+        self._attr_device_info = device.device_info
+
+    async def async_added_to_hass(self) -> None:
+        self._dev.register_listener(self.async_write_ha_state)
+
+
+class AveTempSensor(_BaseAveSensor):
     _attr_name = "Temperatura"
     _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
-    def __init__(self, coordinator):
-        self._coord = coordinator
-        self._attr_unique_id = f"{coordinator.plant_id}_{coordinator.serial_prefix}_temp"
-        self._attr_device_info = coordinator.device_info
-
-    async def async_added_to_hass(self):
-        self._coord.register_listener(self.async_write_ha_state)
+    def __init__(self, device: AveThermostatDevice) -> None:
+        super().__init__(device)
+        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_temp"
 
     @property
     def native_value(self):
-        return self._coord.current_temperature
+        return self._dev.current_temperature
 
 
-class AveHumiditySensor(SensorEntity):
-    """Sensore Umidità relativa."""
-
-    _attr_has_entity_name = True
+class AveHumiditySensor(_BaseAveSensor):
     _attr_name = "Umidità"
     _attr_device_class = SensorDeviceClass.HUMIDITY
-    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = PERCENTAGE
 
-    def __init__(self, coordinator):
-        self._coord = coordinator
-        self._attr_unique_id = f"{coordinator.plant_id}_{coordinator.serial_prefix}_hum"
-        self._attr_device_info = coordinator.device_info
-
-    async def async_added_to_hass(self):
-        self._coord.register_listener(self.async_write_ha_state)
+    def __init__(self, device: AveThermostatDevice) -> None:
+        super().__init__(device)
+        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_humidity"
 
     @property
     def native_value(self):
-        return self._coord.current_humidity
+        return self._dev.current_humidity
 
 
-class AveCpuTempSensor(SensorEntity):
-    """Sensore diagnostico temperatura CPU interna."""
-
-    _attr_has_entity_name = True
+class AveCpuTempSensor(_BaseAveSensor):
     _attr_name = "Temperatura CPU"
     _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
 
-    def __init__(self, coordinator):
-        self._coord = coordinator
-        self._attr_unique_id = f"{coordinator.plant_id}_{coordinator.serial_prefix}_cpu"
-        self._attr_device_info = coordinator.device_info
-
-    async def async_added_to_hass(self):
-        self._coord.register_listener(self.async_write_ha_state)
+    def __init__(self, device: AveThermostatDevice) -> None:
+        super().__init__(device)
+        self._attr_unique_id = f"{device.plant_id}_{device.device_id}_cpu_temp"
 
     @property
     def native_value(self):
-        return self._coord.cpu_temperature
-
+        return self._dev.cpu_temperature
