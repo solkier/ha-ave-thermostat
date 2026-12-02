@@ -1,9 +1,22 @@
 """Client HTTP per autenticazione e scoperta impianti su AVE Cloud."""
 import hashlib
+import logging
 import time
 import aiohttp
 
-from .const import AVE_API_URL, AVE_HASH_SALT
+from .const import AVE_API_URL, AVE_BASE_URL, AVE_HASH_SALT
+
+_LOGGER = logging.getLogger(__name__)
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "X-Requested-With": "XMLHttpRequest",
+    "Referer": f"{AVE_BASE_URL}/sinottico2.0/UI/",
+}
 
 
 def compute_userparam(email: str, password: str) -> str:
@@ -44,11 +57,21 @@ class AveCloudApiClient:
             "hash": compute_request_hash(self.userparam, ts),
         }
         try:
-            async with self._session.get(AVE_API_URL, params=params, timeout=15) as resp:
+            async with self._session.get(
+                AVE_API_URL,
+                params=params,
+                headers=DEFAULT_HEADERS,
+                ssl=False,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
                 if resp.status != 200:
+                    _LOGGER.error("AVE Cloud checkuser2 HTTP %s", resp.status)
                     raise AveConnectionError(f"HTTP {resp.status}")
                 data = await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
+        except AveConnectionError:
+            raise
+        except Exception as err:
+            _LOGGER.error("Errore connessione AVE Cloud checkuser2: %s", err)
             raise AveConnectionError(str(err)) from err
 
         if not isinstance(data, dict) or data.get("login") != "OK":
@@ -64,12 +87,26 @@ class AveCloudApiClient:
             "ts": str(ts),
             "hash": compute_request_hash(self.userparam, ts),
         }
+        headers = {
+            **DEFAULT_HEADERS,
+            "Referer": f"{AVE_BASE_URL}/sinottico2.0/UI/listImpianti.php",
+        }
         try:
-            async with self._session.get(AVE_API_URL, params=params, timeout=15) as resp:
+            async with self._session.get(
+                AVE_API_URL,
+                params=params,
+                headers=headers,
+                ssl=False,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
                 if resp.status != 200:
+                    _LOGGER.error("AVE Cloud listext4 HTTP %s", resp.status)
                     raise AveConnectionError(f"HTTP {resp.status}")
                 data = await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
+        except AveConnectionError:
+            raise
+        except Exception as err:
+            _LOGGER.error("Errore connessione AVE Cloud listext4: %s", err)
             raise AveConnectionError(str(err)) from err
 
         if not isinstance(data, list):
@@ -79,7 +116,6 @@ class AveCloudApiClient:
         for plant in data:
             if str(plant.get("UserStatus")) == "9":
                 continue
-            # Tipo 3 = Sistema IoT (termostati Wi-Fi / Domina Smart IoT)
             if str(plant.get("Tipo")) == "3":
                 iot_plants.append(
                     {
@@ -89,4 +125,3 @@ class AveCloudApiClient:
                     }
                 )
         return iot_plants
-
