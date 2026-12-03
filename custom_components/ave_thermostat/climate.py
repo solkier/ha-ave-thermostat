@@ -2,6 +2,7 @@
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -49,7 +50,7 @@ class AveClimateEntity(ClimateEntity):
         self._dev = device
         self._attr_unique_id = f"{device.plant_id}_{device.device_id}_climate"
         self._attr_device_info = device.device_info
-        self._attr_target_temperature_step = coordinator.step
+        self._attr_target_temperature_step = float(coordinator.step)
 
     async def async_added_to_hass(self) -> None:
         self._dev.register_listener(self.async_write_ha_state)
@@ -57,11 +58,13 @@ class AveClimateEntity(ClimateEntity):
 
     @property
     def current_temperature(self) -> float | None:
-        return self._dev.current_temperature
+        val = self._dev.current_temperature
+        return float(val) if val is not None else None
 
     @property
     def target_temperature(self) -> float | None:
-        return self._dev.target_temperature
+        val = self._dev.target_temperature
+        return float(val) if val is not None else None
 
     @property
     def current_humidity(self) -> int | None:
@@ -74,13 +77,27 @@ class AveClimateEntity(ClimateEntity):
         return HVACMode.COOL if self._dev.season == "Estate" else HVACMode.HEAT
 
     @property
+    def hvac_action(self) -> HVACAction:
+        """Restituisce lo stato operativo reale richiesto da Apple HomeKit."""
+        if not self._dev.is_on:
+            return HVACAction.OFF
+        curr = self.current_temperature
+        targ = self.target_temperature
+        if curr is not None and targ is not None:
+            if self.hvac_mode == HVACMode.HEAT and curr < targ:
+                return HVACAction.HEATING
+            if self.hvac_mode == HVACMode.COOL and curr > targ:
+                return HVACAction.COOLING
+        return HVACAction.IDLE
+
+    @property
     def preset_mode(self) -> str:
         return self._dev.function_mode
 
     async def async_set_temperature(self, **kwargs) -> None:
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is not None:
-            await self._coord.send_setpoint(self._dev, temp)
+            await self._coord.send_setpoint(self._dev, float(temp))
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
@@ -101,3 +118,5 @@ class AveClimateEntity(ClimateEntity):
         await self._coord.send_program_flags(self._dev, is_on=True)
 
     async def async_turn_off(self) -> None:
+        await self._coord.send_program_flags(self._dev, is_on=False)
+
