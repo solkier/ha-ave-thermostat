@@ -101,4 +101,3 @@ class AveClimateEntity(ClimateEntity):
         await self._coord.send_program_flags(self._dev, is_on=True)
 
     async def async_turn_off(self) -> None:
-        await self._coord.send_program_flags(self._dev, is_on=False)
