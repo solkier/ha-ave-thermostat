@@ -1,4 +1,4 @@
-"""Coordinatore WebSocket AVE Cloud con dispositivo unico unificato."""
+"""Coordinatore WebSocket AVE Cloud con dispositivo unico unificato (Anti-Reset)."""
 import asyncio
 import base64
 from dataclasses import dataclass, field
@@ -58,7 +58,8 @@ class AveThermostatDevice:
     season: str = "Inverno"
     function_mode: str = "Manuale"
     view_mode: str = "Umidità"
-    cmd_params_prefix: str = "68190101C099003A01010B01010205000005321E0003"
+    cmd_params_prefix: str | None = None
+    params_synced: bool = False
     flags_byte: int = 0x11
     splits_byte: int = 0x00
     listeners: list[Callable[[], None]] = field(default_factory=list)
@@ -155,6 +156,18 @@ class AveThermostatCoordinator:
         except asyncio.CancelledError:
             pass
 
+    async def _request_parameters_sync(self, ws) -> None:
+        """Richiede i parametri reali del termostato per evitare scritture con valori vecchi."""
+        disc_body = "68080101C08900"
+        await ws.send_str(
+            build_ws_frame("ABM", disc_body + build_crc_avebus(disc_body)).decode("latin1")
+        )
+        await asyncio.sleep(0.2)
+        temp_body = "C0070101C037"
+        await ws.send_str(
+            build_ws_frame("ABM", temp_body + build_crc_avebus(temp_body)).decode("latin1")
+        )
+
     async def _ws_loop(self) -> None:
         system_id_b64 = base64.b64encode(self.plant_id.encode("ascii")).decode("ascii")
         headers = {
@@ -181,6 +194,9 @@ class AveThermostatCoordinator:
                     self._ws = ws
                     _LOGGER.info("Connesso a AVE Cloud WebSocket per impianto %s", self.plant_id)
 
+                    if "MAIN" in self.devices:
+                        self.devices["MAIN"].params_synced = False
+
                     if self._pong_task:
                         self._pong_task.cancel()
                     self._pong_task = self.hass.async_create_background_task(
@@ -198,18 +214,7 @@ class AveThermostatCoordinator:
                     await ws.send_bytes(build_ws_frame("IOT", "TT"))
                     await asyncio.sleep(0.3)
 
-                    # Richiesta ufficiale PARAMETERS_DISCOVERY (Frame 43 -> risposta 6819)
-                    disc_body = "68080101C08900"
-                    await ws.send_str(
-                        build_ws_frame("ABM", disc_body + build_crc_avebus(disc_body)).decode("latin1")
-                    )
-                    await asyncio.sleep(0.2)
-
-                    # Richiesta ufficiale READ_TEMPERATURE (Frame 45)
-                    temp_body = "C0070101C037"
-                    await ws.send_str(
-                        build_ws_frame("ABM", temp_body + build_crc_avebus(temp_body)).decode("latin1")
-                    )
+                    await self._request_parameters_sync(ws)
 
                     async for msg in ws:
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
@@ -228,6 +233,8 @@ class AveThermostatCoordinator:
                     "Connessione AVE Cloud persa (%s), riconnessione tra 15s...", err
                 )
                 self._ws = None
+                if "MAIN" in self.devices:
+                    self.devices["MAIN"].params_synced = False
                 await asyncio.sleep(15)
             finally:
                 if self._pong_task:
@@ -305,13 +312,16 @@ class AveThermostatCoordinator:
             updated = True
 
         elif hex_data.startswith("6819"):
-            if hex_data.startswith("68190101C099"):
+            if hex_data.startswith("68190101C099") and len(hex_data) >= 52:
                 device.cmd_params_prefix = hex_data[:44]
+                device.params_synced = True
             flags = int(hex_data[-8:-6], 16)
             device.flags_byte = flags
             device.splits_byte = int(hex_data[-6:-4], 16)
             device.is_on = not bool(flags & 0x04)
             device.child_lock = bool(flags & 0x02)
+            device.window_control = bool(flags & 0x08)
+            device.night_reduction = bool(flags & 0x40)
             device.season = "Estate" if (flags & 0x01) else "Inverno"
             updated = True
 
@@ -340,6 +350,13 @@ class AveThermostatCoordinator:
         season=None,
     ) -> None:
         if not self._ws:
+            return
+
+        if not device.params_synced or not device.cmd_params_prefix:
+            _LOGGER.warning(
+                "Parametri T44 non ancora sincronizzati: richiedo lettura e blocco scrittura per evitare reset."
+            )
+            await self._request_parameters_sync(self._ws)
             return
 
         flags = device.flags_byte
@@ -392,9 +409,6 @@ class AveThermostatCoordinator:
     async def send_setpoint(self, device: AveThermostatDevice, temp: float) -> None:
         if not self._ws:
             return
-
-        await self.send_mode_and_view(device, function_mode="Manuale")
-        await asyncio.sleep(0.2)
 
         temp_int = int(round(temp * 10))
         avebus_body = f"10090101C063{temp_int:04X}"
