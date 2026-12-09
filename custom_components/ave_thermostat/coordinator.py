@@ -3,6 +3,7 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 import logging
+from pathlib import Path
 from typing import Callable
 import aiohttp
 from homeassistant.helpers.entity import DeviceInfo
@@ -81,6 +82,7 @@ class AveThermostatDevice:
         for cb in list(self.listeners):
             cb()
 
+
 class AveThermostatCoordinator:
     """Gestisce il WebSocket AVE Cloud e unifica il termostato in un solo dispositivo."""
 
@@ -108,6 +110,24 @@ class AveThermostatCoordinator:
         self._task = None
         self._pong_task = None
         self._stopped = False
+        self._prefix_file = Path(__file__).parent / f".prefix_{self.plant_id}.txt"
+
+    def _load_cached_prefix(self) -> str | None:
+        try:
+            if self._prefix_file.exists():
+                val = self._prefix_file.read_text(encoding="ascii").strip()
+                if val.startswith("68190101C099") and len(val) == 44:
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def _save_cached_prefix(self, prefix: str) -> None:
+        try:
+            if prefix.startswith("68190101C099") and len(prefix) == 44:
+                self._prefix_file.write_text(prefix, encoding="ascii")
+        except Exception:
+            pass
 
     def register_platform_callback(
         self, platform: str, callback: Callable[[AveThermostatDevice], None]
@@ -120,14 +140,17 @@ class AveThermostatCoordinator:
     def _get_or_create_device(self, custom_name: str | None = None) -> AveThermostatDevice:
         """Restituisce o crea l'unico dispositivo termostato unificato."""
         if "MAIN" not in self.devices:
+            cached = self._load_cached_prefix()
             device = AveThermostatDevice(
                 plant_id=self.plant_id,
                 plant_name=self.plant_name,
                 device_id="0101",
                 name=custom_name or f"Termostato {self.plant_name}",
+                cmd_params_prefix=cached,
+                params_synced=bool(cached),
             )
             self.devices["MAIN"] = device
-            _LOGGER.info("Termostato AVE unificato creato: %s", device.name)
+            _LOGGER.info("Termostato AVE unificato creato: %s (prefix_cached=%s)", device.name, bool(cached))
             for cb in self._platform_callbacks.values():
                 cb(device)
         elif custom_name and self.devices["MAIN"].name.startswith("Termostato "):
@@ -164,6 +187,11 @@ class AveThermostatCoordinator:
             build_ws_frame("ABM", disc_body + build_crc_avebus(disc_body)).decode("latin1")
         )
         await asyncio.sleep(0.2)
+        disc_body_1 = "68080101C08901"
+        await ws.send_str(
+            build_ws_frame("ABM", disc_body_1 + build_crc_avebus(disc_body_1)).decode("latin1")
+        )
+        await asyncio.sleep(0.2)
         temp_body = "C0070101C037"
         await ws.send_str(
             build_ws_frame("ABM", temp_body + build_crc_avebus(temp_body)).decode("latin1")
@@ -195,7 +223,7 @@ class AveThermostatCoordinator:
                     self._ws = ws
                     _LOGGER.info("Connesso a AVE Cloud WebSocket per impianto %s", self.plant_id)
 
-                    if "MAIN" in self.devices:
+                    if "MAIN" in self.devices and not self.devices["MAIN"].cmd_params_prefix:
                         self.devices["MAIN"].params_synced = False
 
                     if self._pong_task:
@@ -234,14 +262,13 @@ class AveThermostatCoordinator:
                     "Connessione AVE Cloud persa (%s), riconnessione tra 15s...", err
                 )
                 self._ws = None
-                if "MAIN" in self.devices:
-                    self.devices["MAIN"].params_synced = False
                 await asyncio.sleep(15)
             finally:
                 if self._pong_task:
                     self._pong_task.cancel()
                 if self._session and not self._session.closed:
                     await self._session.close()
+
 
     def _parse_message(self, raw: bytes) -> None:
         if b"PING" in raw and self._ws:
@@ -317,6 +344,7 @@ class AveThermostatCoordinator:
             if hex_data.startswith("68190101C099") and len(hex_data) >= 52:
                 device.cmd_params_prefix = hex_data[:44]
                 device.params_synced = True
+                self._save_cached_prefix(device.cmd_params_prefix)
             flags = int(hex_data[-8:-6], 16)
             device.flags_byte = flags
             device.splits_byte = int(hex_data[-6:-4], 16)
@@ -427,4 +455,5 @@ class AveThermostatCoordinator:
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
         device.target_temperature = temp
         device.notify()
+
 
