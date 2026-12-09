@@ -91,6 +91,7 @@ class AveThermostatDevice:
     def notify(self) -> None:
         for cb in list(self.listeners):
             cb()
+
 class AveThermostatCoordinator:
     """Gestisce il WebSocket AVE Cloud e unifica il termostato in un solo dispositivo."""
 
@@ -118,6 +119,7 @@ class AveThermostatCoordinator:
         self._task = None
         self._pong_task = None
         self._stopped = False
+        self._cmd_lock = asyncio.Lock()
 
     def register_platform_callback(
         self, platform: str, callback: Callable[[AveThermostatDevice], None]
@@ -252,6 +254,7 @@ class AveThermostatCoordinator:
                     self._pong_task.cancel()
                 if self._session and not self._session.closed:
                     await self._session.close()
+
     def _parse_message(self, raw: bytes) -> None:
         if b"PING" in raw and self._ws:
             self.hass.async_create_task(self._ws.send_bytes(build_ws_frame("PONG")))
@@ -330,21 +333,23 @@ class AveThermostatCoordinator:
             ):
                 device.cmd_params_prefix = hex_data[:44]
                 device.params_synced = True
-            else:
-                _LOGGER.debug(
-                    "Frame 6819 scartato dal salvataggio prefisso (Anti-Reset): %s", hex_data
-                )
 
-            if time.monotonic() >= device.ignore_flags_until and verify_crc_avebus(hex_data):
+            if verify_crc_avebus(hex_data):
                 flags = int(hex_data[-8:-6], 16)
-                device.flags_byte = flags
-                device.splits_byte = int(hex_data[-6:-4], 16)
-                device.is_on = not bool(flags & 0x04)
-                device.child_lock = bool(flags & 0x02)
-                device.window_control = bool(flags & 0x08)
-                device.night_reduction = bool(flags & 0x40)
-                device.season = "Estate" if (flags & 0x01) else "Inverno"
-                updated = True
+                incoming_is_on = not bool(flags & 0x04)
+
+                if (
+                    time.monotonic() >= device.ignore_flags_until
+                    or incoming_is_on == device.is_on
+                ):
+                    device.flags_byte = flags
+                    device.splits_byte = int(hex_data[-6:-4], 16)
+                    device.is_on = incoming_is_on
+                    device.child_lock = bool(flags & 0x02)
+                    device.window_control = bool(flags & 0x08)
+                    device.night_reduction = bool(flags & 0x40)
+                    device.season = "Estate" if (flags & 0x01) else "Inverno"
+                    updated = True
 
         if updated:
             device.notify()
@@ -374,49 +379,51 @@ class AveThermostatCoordinator:
             _LOGGER.warning("WebSocket AVE non connesso: impossibile inviare comando.")
             return
 
-        if not device.params_synced or not device.cmd_params_prefix:
-            _LOGGER.info("Sincronizzazione parametri T44 prima dell'invio comando...")
-            await self._request_parameters_sync(self._ws)
-            for _ in range(20):
-                await asyncio.sleep(0.1)
-                if device.params_synced and device.cmd_params_prefix:
-                    break
+        async with self._cmd_lock:
+            if not device.params_synced or not device.cmd_params_prefix:
+                device.ignore_flags_until = 0.0
+                await self._request_parameters_sync(self._ws)
+                for _ in range(20):
+                    await asyncio.sleep(0.1)
+                    if device.params_synced and device.cmd_params_prefix:
+                        break
 
-        if (
-            not device.params_synced
-            or not device.cmd_params_prefix
-            or not device.cmd_params_prefix.startswith("68190101C099")
-            or len(device.cmd_params_prefix) != 44
-        ):
-            _LOGGER.warning(
-                "Blocco Anti-Reset attivo: parametri T44 non ricevuti in tempo. Riprova tra un attimo."
-            )
-            return
+            if (
+                not device.params_synced
+                or not device.cmd_params_prefix
+                or not device.cmd_params_prefix.startswith("68190101C099")
+                or len(device.cmd_params_prefix) != 44
+            ):
+                _LOGGER.warning(
+                    "Blocco Anti-Reset attivo: parametri T44 non ricevuti in tempo."
+                )
+                return
 
-        flags = device.flags_byte
-        if is_on is not None:
-            flags = (flags & ~0x04) if is_on else (flags | 0x04)
-            device.is_on = is_on
-        if child_lock is not None:
-            flags = (flags | 0x02) if child_lock else (flags & ~0x02)
-            device.child_lock = child_lock
-        if window_control is not None:
-            flags = (flags | 0x08) if window_control else (flags & ~0x08)
-            device.window_control = window_control
-        if night_reduction is not None:
-            flags = (flags | 0x40) if night_reduction else (flags & ~0x40)
-            device.night_reduction = night_reduction
-        if season is not None:
-            flags = (flags | 0x01) if season == "Estate" else (flags & ~0x01)
-            device.season = season
+            flags = device.flags_byte
+            if is_on is not None:
+                flags = (flags & ~0x04) if is_on else (flags | 0x04)
+                device.is_on = is_on
+            if child_lock is not None:
+                flags = (flags | 0x02) if child_lock else (flags & ~0x02)
+                device.child_lock = child_lock
+            if window_control is not None:
+                flags = (flags | 0x08) if window_control else (flags & ~0x08)
+                device.window_control = window_control
+            if night_reduction is not None:
+                flags = (flags | 0x40) if night_reduction else (flags & ~0x40)
+                device.night_reduction = night_reduction
+            if season is not None:
+                flags = (flags | 0x01) if season == "Estate" else (flags & ~0x01)
+                device.season = season
 
-        device.flags_byte = flags
-        device.ignore_flags_until = time.monotonic() + 2.5
+            device.flags_byte = flags
+            device.ignore_flags_until = time.monotonic() + 2.0
 
-        avebus_body = f"{device.cmd_params_prefix}{flags:02X}{device.splits_byte:02X}"
-        avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
-        device.notify()
+            avebus_body = f"{device.cmd_params_prefix}{flags:02X}{device.splits_byte:02X}"
+            avebus_msg = avebus_body + build_crc_avebus(avebus_body)
+            await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
+            device.notify()
+            await asyncio.sleep(0.35)
 
     async def send_mode_and_view(
         self,
@@ -427,28 +434,31 @@ class AveThermostatCoordinator:
         if not self._ws:
             return
 
-        mode_map = {"Automatico": 0, "Manuale": 1, "Assente": 2}
-        view_map = {"Spento": 0, "Umidità": 1, "Ora": 2, "Data": 3}
+        async with self._cmd_lock:
+            mode_map = {"Automatico": 0, "Manuale": 1, "Assente": 2}
+            view_map = {"Spento": 0, "Umidità": 1, "Ora": 2, "Data": 3}
 
-        if function_mode is not None:
-            device.function_mode = function_mode
-        if view_mode is not None:
-            device.view_mode = view_mode
+            if function_mode is not None:
+                device.function_mode = function_mode
+            if view_mode is not None:
+                device.view_mode = view_mode
 
-        f_code = mode_map.get(device.function_mode, 1)
-        v_code = 0x80 | view_map.get(device.view_mode, 1)
-        avebus_body = f"78120101C056430001003A{f_code:02X}{v_code:02X}00000000"
-        avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
-        device.notify()
+            f_code = mode_map.get(device.function_mode, 1)
+            v_code = 0x80 | view_map.get(device.view_mode, 1)
+            avebus_body = f"78120101C056430001003A{f_code:02X}{v_code:02X}00000000"
+            avebus_msg = avebus_body + build_crc_avebus(avebus_body)
+            await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
+            device.notify()
 
     async def send_setpoint(self, device: AveThermostatDevice, temp: float) -> None:
         if not self._ws:
             return
 
-        temp_int = int(round(temp * 10))
-        avebus_body = f"10090101C063{temp_int:04X}"
-        avebus_msg = avebus_body + build_crc_avebus(avebus_body)
-        await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
-        device.target_temperature = temp
-        device.notify()
+        async with self._cmd_lock:
+            temp_int = int(round(temp * 10))
+            avebus_body = f"10090101C063{temp_int:04X}"
+            avebus_msg = avebus_body + build_crc_avebus(avebus_body)
+            await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
+            device.target_temperature = temp
+            device.notify()
+
