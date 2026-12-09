@@ -23,15 +23,6 @@ def build_crc_avebus(hex_str: str) -> str:
     return f"{crc:04X}"
 
 
-def verify_crc_avebus(full_hex: str) -> bool:
-    """Verifica che il frame AVEbus ricevuto non sia corrotto (Anti-Reset)."""
-    if len(full_hex) < 8 or len(full_hex) % 2 != 0:
-        return False
-    body = full_hex[:-4]
-    received_crc = full_hex[-4:].upper()
-    return build_crc_avebus(body) == received_crc
-
-
 def build_crc_ws(frame_str: str) -> str:
     """Calcola il CRC a 8-bit ufficiale WS_CONNECTION_buildCRC."""
     xor_val = 0
@@ -91,6 +82,7 @@ class AveThermostatDevice:
     def notify(self) -> None:
         for cb in list(self.listeners):
             cb()
+
 
 class AveThermostatCoordinator:
     """Gestisce il WebSocket AVE Cloud e unifica il termostato in un solo dispositivo."""
@@ -255,6 +247,7 @@ class AveThermostatCoordinator:
                 if self._session and not self._session.closed:
                     await self._session.close()
 
+
     def _parse_message(self, raw: bytes) -> None:
         if b"PING" in raw and self._ws:
             self.hass.async_create_task(self._ws.send_bytes(build_ws_frame("PONG")))
@@ -289,7 +282,7 @@ class AveThermostatCoordinator:
             hex_data.startswith("B809FF01")
             or (hex_data.startswith("781D") and len(hex_data) >= 48)
             or (hex_data.startswith("7818") and len(hex_data) >= 48)
-            or (hex_data.startswith("6819") and len(hex_data) >= 52)
+            or (hex_data.startswith("6819") and len(hex_data) >= 48)
         )
         if not is_thermostat_frame:
             return
@@ -326,16 +319,15 @@ class AveThermostatCoordinator:
             updated = True
 
         elif hex_data.startswith("6819"):
-            if (
-                hex_data.startswith("68190101C099")
-                and len(hex_data) == 52
-                and verify_crc_avebus(hex_data)
-            ):
+            _LOGGER.debug("Frame 6819 ricevuto (len=%s): %s", len(hex_data), hex_data)
+
+            if hex_data.startswith("68190101C099") and len(hex_data) >= 48:
                 device.cmd_params_prefix = hex_data[:44]
                 device.params_synced = True
 
-            if verify_crc_avebus(hex_data):
-                flags = int(hex_data[-8:-6], 16)
+            if len(hex_data) >= 48:
+                flags = int(hex_data[44:46], 16)
+                splits = int(hex_data[46:48], 16)
                 incoming_is_on = not bool(flags & 0x04)
 
                 if (
@@ -343,7 +335,7 @@ class AveThermostatCoordinator:
                     or incoming_is_on == device.is_on
                 ):
                     device.flags_byte = flags
-                    device.splits_byte = int(hex_data[-6:-4], 16)
+                    device.splits_byte = splits
                     device.is_on = incoming_is_on
                     device.child_lock = bool(flags & 0x02)
                     device.window_control = bool(flags & 0x08)
@@ -383,19 +375,16 @@ class AveThermostatCoordinator:
             if not device.params_synced or not device.cmd_params_prefix:
                 device.ignore_flags_until = 0.0
                 await self._request_parameters_sync(self._ws)
-                for _ in range(20):
+                for _ in range(25):
                     await asyncio.sleep(0.1)
                     if device.params_synced and device.cmd_params_prefix:
                         break
 
-            if (
-                not device.params_synced
-                or not device.cmd_params_prefix
-                or not device.cmd_params_prefix.startswith("68190101C099")
-                or len(device.cmd_params_prefix) != 44
+            if not device.cmd_params_prefix or not device.cmd_params_prefix.startswith(
+                "68190101C099"
             ):
                 _LOGGER.warning(
-                    "Blocco Anti-Reset attivo: parametri T44 non ricevuti in tempo."
+                    "Blocco Anti-Reset: nessun frame 68190101C099 ricevuto. Riprova tra 2 secondi."
                 )
                 return
 
@@ -461,4 +450,5 @@ class AveThermostatCoordinator:
             await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
             device.target_temperature = temp
             device.notify()
+
 
