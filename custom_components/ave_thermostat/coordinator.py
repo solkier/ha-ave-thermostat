@@ -3,6 +3,7 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 import logging
+import time
 from typing import Callable
 import aiohttp
 from homeassistant.helpers.entity import DeviceInfo
@@ -20,6 +21,15 @@ def build_crc_avebus(hex_str: str) -> str:
         crc += 255 - byte_val
     crc = (65535 - crc) & 0xFFFF
     return f"{crc:04X}"
+
+
+def verify_crc_avebus(full_hex: str) -> bool:
+    """Verifica che il frame AVEbus ricevuto non sia corrotto (Anti-Reset)."""
+    if len(full_hex) < 8 or len(full_hex) % 2 != 0:
+        return False
+    body = full_hex[:-4]
+    received_crc = full_hex[-4:].upper()
+    return build_crc_avebus(body) == received_crc
 
 
 def build_crc_ws(frame_str: str) -> str:
@@ -62,6 +72,7 @@ class AveThermostatDevice:
     params_synced: bool = False
     flags_byte: int = 0x11
     splits_byte: int = 0x00
+    ignore_flags_until: float = 0.0
     listeners: list[Callable[[], None]] = field(default_factory=list)
 
     @property
@@ -312,18 +323,28 @@ class AveThermostatCoordinator:
             updated = True
 
         elif hex_data.startswith("6819"):
-            if hex_data.startswith("68190101C099") and len(hex_data) >= 52:
+            if (
+                hex_data.startswith("68190101C099")
+                and len(hex_data) == 52
+                and verify_crc_avebus(hex_data)
+            ):
                 device.cmd_params_prefix = hex_data[:44]
                 device.params_synced = True
-            flags = int(hex_data[-8:-6], 16)
-            device.flags_byte = flags
-            device.splits_byte = int(hex_data[-6:-4], 16)
-            device.is_on = not bool(flags & 0x04)
-            device.child_lock = bool(flags & 0x02)
-            device.window_control = bool(flags & 0x08)
-            device.night_reduction = bool(flags & 0x40)
-            device.season = "Estate" if (flags & 0x01) else "Inverno"
-            updated = True
+            else:
+                _LOGGER.debug(
+                    "Frame 6819 scartato dal salvataggio prefisso (Anti-Reset): %s", hex_data
+                )
+
+            if time.monotonic() >= device.ignore_flags_until and verify_crc_avebus(hex_data):
+                flags = int(hex_data[-8:-6], 16)
+                device.flags_byte = flags
+                device.splits_byte = int(hex_data[-6:-4], 16)
+                device.is_on = not bool(flags & 0x04)
+                device.child_lock = bool(flags & 0x02)
+                device.window_control = bool(flags & 0x08)
+                device.night_reduction = bool(flags & 0x40)
+                device.season = "Estate" if (flags & 0x01) else "Inverno"
+                updated = True
 
         if updated:
             device.notify()
@@ -350,13 +371,26 @@ class AveThermostatCoordinator:
         season=None,
     ) -> None:
         if not self._ws:
+            _LOGGER.warning("WebSocket AVE non connesso: impossibile inviare comando.")
             return
 
         if not device.params_synced or not device.cmd_params_prefix:
-            _LOGGER.warning(
-                "Parametri T44 non ancora sincronizzati: richiedo lettura e blocco scrittura per evitare reset."
-            )
+            _LOGGER.info("Sincronizzazione parametri T44 prima dell'invio comando...")
             await self._request_parameters_sync(self._ws)
+            for _ in range(20):
+                await asyncio.sleep(0.1)
+                if device.params_synced and device.cmd_params_prefix:
+                    break
+
+        if (
+            not device.params_synced
+            or not device.cmd_params_prefix
+            or not device.cmd_params_prefix.startswith("68190101C099")
+            or len(device.cmd_params_prefix) != 44
+        ):
+            _LOGGER.warning(
+                "Blocco Anti-Reset attivo: parametri T44 non ricevuti in tempo. Riprova tra un attimo."
+            )
             return
 
         flags = device.flags_byte
@@ -377,6 +411,8 @@ class AveThermostatCoordinator:
             device.season = season
 
         device.flags_byte = flags
+        device.ignore_flags_until = time.monotonic() + 2.5
+
         avebus_body = f"{device.cmd_params_prefix}{flags:02X}{device.splits_byte:02X}"
         avebus_msg = avebus_body + build_crc_avebus(avebus_body)
         await self._ws.send_str(build_ws_frame("ABM", avebus_msg).decode("latin1"))
